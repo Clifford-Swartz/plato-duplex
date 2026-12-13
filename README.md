@@ -1,11 +1,13 @@
 # plato-duplex
 
+> **Debugging or bringing this up on the desktop?** Start with **[`DESKTOP_HANDOFF.md`](DESKTOP_HANDOFF.md)** — it covers all inspirations & product links (Familiar-1, Rime Prism, AmphionLive-1.0, Plato's Key `cb_eval`), verified training results, Hugging Face weight links, and the step-by-step 24 GB AMD desktop debugging checklist (including known gotchas).
+
 Adapts **Qwen4-35B-A3B-Plato-v3-Heretic** into an 80 ms (12.5 Hz) full-duplex voice interaction Thinker following the Apache-2.0 **AmphionLive-1.0** (`arXiv:2612.13684`) recipe, while keeping all 256 routed MoE experts and the 20B PLE table frozen so the trained trunk LoRA patches directly back into your local desktop GGUF via `patch_qwen4_gguf.py` in ~18s.
 
 ## Architecture
-- **Ears:** Frozen `nvidia/nemotron-3.5-asr-streaming-0.6b` (cache-aware FastConformer, 16 kHz → 80 ms frames, 1024-dim, `[56, 1]` right context).
+- **Ears:** Frozen `nvidia/nemotron-3.5-asr-streaming-0.6b` (cache-aware FastConformer, 16 kHz → 80 ms frames, 1024-dim, `[56, 1]` right context, `USER_FRAME_LAG = 1`).
 - **Projector & Duplex Heads:** 2-layer `AudioProjector(1024 → 2048 → 2048)`, causal 38-frame `UserChannelFusion` (zero-init gates), and `CausalAudioYieldHead` with `h_null` dropout for active-writing barge-in detection.
-- **Thinker:** `Qwen4-35B-A3B-Plato-v3-Heretic` (`vocab_size=248320`, 100% bit-for-bit tokenizer match with `EmiliaDuplex-Compact`!), rank-64 LoRA on the 410 dense trunk matrices (`self_attn`, `linear_attn`, `shared_expert`).
+- **Thinker:** `Qwen4-35B-A3B-Plato-v3-Heretic` (`vocab_size=248320`, 100% bit-for-bit tokenizer match with `EmiliaDuplex-Compact`!), rank-64 LoRA on the 250 GGUF-patchable dense trunk matrices (`self_attn`, `linear_attn`, `shared_expert`).
 - **Mouth (Decoupled, Frozen):** `AmphionLive/AmphionLive-1.0-Talker` (48 kHz causal Dots TTS) or local streaming TTS (Kokoro / Qwen3-TTS) driven purely by the Thinker's text stream.
 - **Silent Turbo Mode (`<tool_call>`):** Unthrottled text generation when emitting tool calls or reasoning — Talker stays silent and audio frames queue until tool output returns.
 
