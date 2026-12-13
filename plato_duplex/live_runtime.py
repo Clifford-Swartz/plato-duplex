@@ -264,6 +264,12 @@ class DesktopDuplexRuntime:
         if consumed:
             nxt_tok = PAD_TOKEN_ID
 
+        # While listening (not in an open assistant turn), only <|im_start|> or <tool_call> can open a turn;
+        # ignore any stray non-PAD token so it never leaks into speech or PLE state.
+        if not st.is_open and nxt_tok not in (PAD_TOKEN_ID, IM_START_ID, TOOL_CALL_ID):
+            nxt_tok = PAD_TOKEN_ID
+            ev.token_id = PAD_TOKEN_ID
+
         st.prev_token_id = nxt_tok
         if nxt_tok == PAD_TOKEN_ID:
             return ev

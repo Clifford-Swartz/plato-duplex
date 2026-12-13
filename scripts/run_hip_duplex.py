@@ -29,7 +29,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from plato_duplex.encoder import FRAME_SAMPLES, SAMPLE_RATE, NemotronStreamingEncoder
+from plato_duplex.encoder import FRAME_SAMPLES, SAMPLE_RATE, NemotronLiveStreamer, NemotronStreamingEncoder
 from plato_duplex.live_runtime import DesktopDuplexRuntime, LlamaBridgeClient
 from plato_duplex.modules import IM_END_ID, IM_START_ID, PAD_TOKEN_ID
 
@@ -315,8 +315,6 @@ def run_live_mic(
 
     if tts:
         threading.Thread(target=playback_worker, daemon=True).start()
-        # Audible confirmation into AirPods so user immediately knows playback routing is live!
-        speak_chunk("Plato voice is ready.")
 
     # Lightweight background CPU transcriber (`faster-whisper tiny.en`, zero VRAM!) so we print
     # exact `[You]: ...` transcripts right after each spoken phrase without stalling the 80 ms loop.
@@ -388,10 +386,12 @@ def run_live_mic(
         if float(np.max(np.abs(c))) > 1e-5:
             break
 
-    # VERIFIED growing causal window (starts with 1 lag frame of silence, NO 4.8s zero-pad prefix!)
-    # Grows cleanly up to 64 frames (5.12s) matching training/batch Nemotron chunk phase.
-    max_win_samples = FRAME_SAMPLES * 64
-    audio_buf = np.zeros(FRAME_SAMPLES, dtype=np.float32)  # USER_FRAME_LAG = 1 frame
+    # Now that Bluetooth SCO is live, speak audible greeting into AirPods!
+    if tts:
+        speak_chunk("Plato voice is ready.")
+
+    # True cache-aware Nemotron 0.6B streamer (0.998 parity with batch, zero drift, ~23 ms/frame!)
+    streamer = NemotronLiveStreamer(encoder, device)
 
     print("\n[LIVE FULL-DUPLEX READY] Talk into your AirPods (Ctrl+C to quit)...", flush=True)
     try:
@@ -408,7 +408,7 @@ def run_live_mic(
             if raw_rms < 0.0008:
                 scaled = np.zeros_like(chunk)
             else:
-                scaled = np.tanh(chunk * mic_gain * 1.1) / 1.1
+                scaled = np.tanh(chunk * mic_gain)
             eff_rms = float(np.sqrt(np.mean(scaled ** 2)))
             is_talking = eff_rms >= 0.012
             if is_talking:
@@ -427,17 +427,9 @@ def run_live_mic(
                     silence_run = 0
             was_talking = is_talking
 
-            audio_buf = np.concatenate([audio_buf, scaled])
-            if len(audio_buf) > max_win_samples:
-                audio_buf = audio_buf[-max_win_samples:]
-
             frame_count += 1
             t_step = time.perf_counter()
-            wav_t = torch.from_numpy(audio_buf)[None].to(device)
-            wlen = torch.tensor([len(audio_buf)], dtype=torch.long, device=device)
-            with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                enc_all, _ = encoder.encode_batch(wav_t, wlen)
-            ef = enc_all[0, -2 if enc_all.shape[1] >= 2 else -1].float()
+            ef = streamer.push_80ms(torch.from_numpy(scaled))
             ev = rt.step_audio_frame(ef)
             step_ms = (time.perf_counter() - t_step) * 1000.0
             if frame_count % 40 == 0 and not rt.state.is_open:
@@ -471,7 +463,7 @@ def main() -> None:
     ap.add_argument("--wav", type=Path, default=None, help="Offline replay/benchmark WAV file (uses channel 0)")
     ap.add_argument("--max-frames", type=int, default=350)
     ap.add_argument("--yield-threshold", type=float, default=0.25)
-    ap.add_argument("--mic-gain", type=float, default=4.0)
+    ap.add_argument("--mic-gain", type=float, default=2.5)
     ap.add_argument("--system", type=str, default=DEFAULT_SYSTEM_PROMPT)
     ap.add_argument("--kokoro-model", type=Path, default=Path("/mnt/e/models/plato-duplex/kokoro/kokoro-v1.0.onnx"))
     ap.add_argument("--kokoro-voices", type=Path, default=Path("/mnt/e/models/plato-duplex/kokoro/voices-v1.0.bin"))

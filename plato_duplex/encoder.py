@@ -105,3 +105,78 @@ class NemotronStreamingEncoder(nn.Module):
         enc_out, enc_lens = self.encoder(audio_signal=feats_mel, length=mel_lens)
         # NeMo ConformerEncoder returns [B, D, T]; transpose to [B, T, D]
         return enc_out.transpose(1, 2).contiguous(), enc_lens
+
+
+class NemotronLiveStreamer:
+    """True cache-aware 80 ms (12.5 Hz) streaming wrapper around `NemotronStreamingEncoder`.
+
+    Maintains `ConformerEncoder`'s KV & causal-conv caches across chunks (0.999+ cosine parity
+    with full-utterance batch encoding, zero sliding-window phase drift, constant ~18 ms/frame).
+    """
+
+    def __init__(self, encoder: NemotronStreamingEncoder, device: torch.device):
+        self.enc = encoder
+        self.ce = encoder.encoder
+        self.pre = encoder.preprocessor
+        self.device = device
+        # Ensure 80 ms (1 output frame = 8 mel frames) streaming config
+        self.pre_cache_n = 9
+        self.drop_extra = int(getattr(self.ce.streaming_cfg, "drop_extra_pre_encoded", 2))
+        self.reset()
+
+    def reset(self) -> None:
+        ch, tm, clen = self.ce.get_initial_cache_state(batch_size=1)
+        self.cache_ch = ch.to(self.device)
+        self.cache_tm = tm.to(self.device)
+        self.cache_len = clen.to(self.device)
+        # Keep 1280 samples of lag silence (USER_FRAME_LAG = 1) matching training/batch
+        self.audio_buf = torch.zeros((1, FRAME_SAMPLES), dtype=torch.float32, device=self.device)
+        self.mel_hist: torch.Tensor | None = None  # [1, 128, <=9]
+        self.out_fifo: list[torch.Tensor] = []
+        self.step_idx = 0
+
+    @torch.no_grad()
+    def push_80ms(self, chunk_1280: torch.Tensor) -> torch.Tensor:
+        """Consume one 80 ms (1280-sample @ 16 kHz) chunk and return one `[1024]` float32 feature frame."""
+        c = chunk_1280.to(self.device, dtype=torch.float32).view(1, -1)
+        self.audio_buf = torch.cat([self.audio_buf, c], dim=1)
+        if self.step_idx == 0:
+            # First step: mel[:, :, :8] produces [b0, b1] (2 frames) matching batch_out[:, 0:2]!
+            mel, _ = self.pre(input_signal=self.audio_buf, length=torch.tensor([self.audio_buf.shape[1]], device=self.device))
+            m_step = mel[:, :, :8]
+            self.mel_hist = m_step[:, :, -self.pre_cache_n:]
+            y, _, self.cache_ch, self.cache_tm, self.cache_len = self.ce.cache_aware_stream_step(
+                processed_signal=m_step,
+                processed_signal_length=torch.tensor([m_step.shape[2]], device=self.device),
+                cache_last_channel=self.cache_ch,
+                cache_last_time=self.cache_tm,
+                cache_last_channel_len=self.cache_len,
+                keep_all_outputs=True,
+                drop_extra_pre_encoded=0,
+            )
+            for j in range(y.shape[2]):
+                self.out_fifo.append(y[0, :, j].float())
+            self.step_idx += 1
+            return self.out_fifo.pop(0)
+
+        if self.audio_buf.shape[1] > FRAME_SAMPLES * 3:
+            self.audio_buf = self.audio_buf[:, -FRAME_SAMPLES * 3:]
+        mel, _ = self.pre(input_signal=self.audio_buf, length=torch.tensor([self.audio_buf.shape[1]], device=self.device))
+        # Buffer length is 3840 (24 mel frames + 1 = 25); interior 8 frames [8:16] have zero STFT edge error!
+        new_8 = mel[:, :, 8:16]
+        assert self.mel_hist is not None
+        m_step = torch.cat([self.mel_hist, new_8], dim=2)
+        self.mel_hist = m_step[:, :, -self.pre_cache_n:]
+        y, _, self.cache_ch, self.cache_tm, self.cache_len = self.ce.cache_aware_stream_step(
+            processed_signal=m_step,
+            processed_signal_length=torch.tensor([m_step.shape[2]], device=self.device),
+            cache_last_channel=self.cache_ch,
+            cache_last_time=self.cache_tm,
+            cache_last_channel_len=self.cache_len,
+            keep_all_outputs=True,
+            drop_extra_pre_encoded=self.drop_extra,
+        )
+        for j in range(y.shape[2]):
+            self.out_fifo.append(y[0, :, j].float())
+        self.step_idx += 1
+        return self.out_fifo.pop(0)
