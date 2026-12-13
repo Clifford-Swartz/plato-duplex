@@ -1,0 +1,32 @@
+# Large model weights & checkpoints (hosted on Hugging Face: smoothovalrock/Qwen4-35B-A3B-Plato-v3-Duplex)
+weights/
+*.gguf
+*.safetensors
+*.pt
+*.pth
+*.bin
+*.nemo
+
+# Caches & Python artifacts
+.cache/
+**/.cache/
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# C++ build outputs
+build/
+cpp/build/
+*.exe
+*.dll
+*.so
+*.obj
+*.o
+
+# Secrets & OS junk
+.env
+.env.*
+.DS_Store
+Thumbs.db

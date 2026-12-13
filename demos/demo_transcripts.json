@@ -1,0 +1,52 @@
+{
+  "demo1_qa_bargein": {
+    "session_id": "e565b0a13c1d2eb0a83427d2e8076b1f",
+    "duration_sec": 27.7,
+    "gt_turn_starts": [
+      49
+    ],
+    "gt_yield_frames": [
+      158
+    ],
+    "events": [
+      {
+        "type": "turn",
+        "start_frame": 44,
+        "start_sec": 3.52,
+        "spoken_text": "Salt enhances flavor by suppressing bitterness and amplifying sweetness and umami. It also increases saliva production, which helps dissolve taste molecules better, making coffee taste richer and more balanced.",
+        "tool_call": "",
+        "audio_sec": 14.25
+      },
+      {
+        "type": "YIELD_BARGE_IN",
+        "frame": 112,
+        "sec": 8.96,
+        "yield_prob": 0.2942
+      }
+    ]
+  },
+  "demo2_delegation_toolcall": {
+    "session_id": "aefddae9c33bb484449e16f5c3ff45dd",
+    "duration_sec": 26.1,
+    "gt_turn_starts": [
+      84,
+      250
+    ],
+    "gt_yield_frames": [],
+    "events": [
+      {
+        "type": "turn",
+        "start_frame": 83,
+        "start_sec": 6.64,
+        "spoken_text": "Sure, go ahead and send it.",
+        "tool_call": "",
+        "audio_sec": 1.83
+      }
+    ]
+  },
+  "demo3_voiceclone": {
+    "ref_clip_sec": 5.03,
+    "cloned_reply_sec": 9.87,
+    "spoken_text": "Hey Cliff! Plato full duplex is officially alive. You are hearing my voice cloned zero-shot from a six second reference clip, and if you interrupt me mid-sentence, I'll stop immediately and listen."
+  }
+}
