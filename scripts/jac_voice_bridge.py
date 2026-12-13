@@ -91,11 +91,13 @@ QA_VOICE_SYSTEM_PROMPT = (
 # Phrases Plato naturally speaks when handing a live/local task off to our local op=3 Gear-2 tool agent
 _DELEGATE_ACK_RE = re.compile(
     r"\b("
-    r"let me (look|check|pull|open|run|find|see|grab|get|fetch|search|inspect|list)|"
-    r"i'?ll (look|check|pull|open|run|find|get|fetch|search|grab|handle|take a look)|"
+    r"let me (look|check|pull|open|run|find|see|grab|get|fetch|search|inspect|list|"
+    r"create|write|make|build|generate|code|draft|start|set up|put together|do|try)|"
+    r"i'?ll (look|check|pull|open|run|find|get|fetch|search|grab|handle|take a look|"
+    r"create|write|make|build|generate|code|draft|start|set up|put together)|"
     r"looking that up|checking that|checking now|pulling that up|on it|"
     r"one (moment|second|sec)|hold on|hang on|give me a (second|sec|moment)|"
-    r"i'?m (checking|looking|opening|running|fetching)|"
+    r"i'?m (checking|looking|opening|running|fetching|creating|writing|building|making|generating|coding|working on)|"
     r"(don'?t|do not) have (live |internet |real[- ]?time )?access|"
     r"can'?t (check|access|see|open|browse) (live|real[- ]?time|your|local|the current|files|folders)"
     r")\b",
@@ -106,14 +108,15 @@ _DELEGATE_ACK_RE = re.compile(
 # Direct user-action intent detector (catches tool requests even if Gear-1 tries to bluff!)
 _USER_ACTION_RE = re.compile(
     r"\b("
-    r"write (a |me |the )?(python|rust|c|c\+\+|bash|html|js|script|program|code|firmware)|"
-    r"create (a |the )?(file|script|program|pcb|schematic|simulation)|"
+    r"(write|make|build|create|code|generate|draft)\b.{0,45}\b"
+    r"(python|pycon|rust|c\+\+|bash|html|js|javascript|script|program|code|firmware|file|simulation|sim|app|game|pcb|schematic|circuit|board)|"
     r"(run|execute|launch) (it|that|the |this )|"
     r"open (the )?(pcb|schematic|sim|simulator|browser|cad|models|settings|datasheet)|"
     r"what('?s| is) the (weather|temperature|forecast|stock price|price of)|"
     r"(list|show|check|what) (files|folders|directories|is in my|is on my desktop|git status)|"
     r"(find|search|compare) .*(microchip|mcu|datasheet|cortex|pic|avr|sam[dl])|"
-    r"(drop|add|build) .*(pcb|schematic|circuit|mcu|board)"
+    r"(drop|add|build) .*(pcb|schematic|circuit|mcu|board)|"
+    r"(python|script|program|simulation|pcb|schematic)\b.{0,30}\b(talking about|asked|requested|mentioned)"
     r")\b",
     re.IGNORECASE,
 )
@@ -456,7 +459,13 @@ def main() -> int:
                     if wav is None:
                         break
                     try:
-                        segs, _ = _wmodel.transcribe(wav, language="en", beam_size=1, vad_filter=False)
+                        segs, _ = _wmodel.transcribe(
+                            wav,
+                            language="en",
+                            beam_size=1,
+                            vad_filter=False,
+                            initial_prompt="Python, PyGame, JAC, KiCad, PCB, MCU, Microchip, ATSAML21, PIC32CM, Qwen4, Plato, Linux, Pop!_OS.",
+                        )
                         txt = " ".join(s.text.strip() for s in segs).strip()
                         if txt:
                             now_t = time.monotonic()
@@ -511,6 +520,7 @@ def main() -> int:
         pending_ack_deadline: list[float] = [0.0]
         pending_ack_user_ts: list[float] = [0.0]
         last_g2_transcript_ts: list[float] = [0.0]
+        last_assistant_done_ts: list[float] = [0.0]
 
         def finish_gear2_with_summary(summary: str, *, ok: bool = True) -> None:
             active_g2[0] = None
@@ -790,6 +800,14 @@ def main() -> int:
                     if fresh:
                         print(f"[duplex] Ack-triggered Gear-2 delegation: {lt_text!r}", file=sys.stderr, flush=True)
                         start_gear2_delegation(lt_text, inject_delegate_call=True)
+            elif active_g2[0] is None and not rt.state.is_speaking and last_assistant_done_ts[0] > 0.0:
+                now_m = time.monotonic()
+                if (now_m - last_assistant_done_ts[0]) <= 3.0:
+                    with latest_transcript_lock:
+                        lt_text, lt_ts = str(latest_transcript[0]), float(latest_transcript[1])
+                    if lt_text and lt_ts > last_g2_transcript_ts[0] and (now_m - lt_ts) <= 10.0 and _USER_ACTION_RE.search(lt_text):
+                        print(f"[duplex] Late-ASR action-triggered Gear-2 delegation: {lt_text!r}", file=sys.stderr, flush=True)
+                        start_gear2_delegation(lt_text, inject_delegate_call=True)
 
             try:
                 chunk = audio_q.get(timeout=0.15)
@@ -884,6 +902,7 @@ def main() -> int:
                             if len(dialogue_log) > 24:
                                 del dialogue_log[:-24]
                     emit({"type": "assistant_done", "text": full})
+                    last_assistant_done_ts[0] = time.monotonic()
                     # Trigger local DFlash2 Gear-2 agent if:
                     #  1. Plato spoke a delegation ack / can't-access phrase, OR
                     #  2. The user's latest spoken request explicitly asked for code/tools/live data
