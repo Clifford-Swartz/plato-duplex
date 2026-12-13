@@ -282,15 +282,30 @@ def _normalize_tools_for_template(tools: list[dict[str, Any]]) -> list[dict[str,
         if not isinstance(t, dict):
             continue
         fn = t.get("function") if (t.get("type") == "function" and isinstance(t.get("function"), dict)) else t
-        name = fn.get("name")
-        if not name:
+        name = str(fn.get("name") or "")
+        if not name or name.startswith("mcp__filesystem__"):
             continue
+        # Keep full uncut descriptions on PCB & Sim tools (jac__pcb_build_circuit lists all built-in parts & pins!)
+        desc_limit = 2200 if name.startswith(("jac__pcb_", "jac__sim_")) else 240
+        param_limit = 240 if name.startswith(("jac__pcb_", "jac__sim_")) else 96
+        params = fn.get("parameters", {"type": "object", "properties": {}})
+        if isinstance(params, dict) and isinstance(params.get("properties"), dict):
+            c_props: dict[str, Any] = {}
+            for k, v in params["properties"].items():
+                if isinstance(v, dict) and "description" in v:
+                    cv = dict(v)
+                    cv["description"] = _trim_desc(cv["description"], param_limit)
+                    c_props[k] = cv
+                else:
+                    c_props[k] = v
+            params = dict(params)
+            params["properties"] = c_props
         out.append({
             "type": "function",
             "function": {
                 "name": name,
-                "description": _trim_desc(fn.get("description", ""), 120),
-                "parameters": _compact_params(fn.get("parameters", {"type": "object", "properties": {}})),
+                "description": _trim_desc(fn.get("description", ""), desc_limit),
+                "parameters": params,
             },
         })
     return out
@@ -306,6 +321,8 @@ class Gear2Task:
     max_steps: int = 16
     use_thinking: bool = False
     include_tools: bool = True
+    tools_called: int = 0
+    nudged_for_tool: bool = False
 
 
 def main() -> int:
@@ -351,20 +368,20 @@ def main() -> int:
     def build_gear2_system_prompt() -> str:
         panels_s = ", ".join(str(p) for p in open_panels) if open_panels else "Chat"
         return (
-            f"You are Plato's local Gear-2 coding & tool agent running on Cliff's Pop!_OS Linux desktop (Black Mamba).\n"
+            f"You are Plato's local Gear-2 coding, hardware & tool agent running on Cliff's Pop!_OS Linux desktop (Black Mamba).\n"
             f"Active workspace directory: {cwd}\n"
             f"Open JAC panels: {panels_s}\n"
             f"Rules:\n"
-            f"1. Execute the user's request immediately using the available tools — never ask permission.\n"
+            f"1. Execute the user's request immediately using `<tool_call>` — NEVER ask permission and NEVER claim you built a PCB, wrote/edited a file, ran a command, or opened a panel unless you actually invoked the `<tool_call>` in this turn and received its tool result.\n"
             f"2. For live weather, news, stock prices, or quick web facts, call `jac__run_shell` using `curl` "
             f"(for weather use `curl -s --max-time 6 'https://wttr.in/<City>?format=3'`).\n"
-            f"3. For files/folders use `jac__list_dir`, `jac__read_file`, or `jac__write_file`. For JAC tabs use `jac__ui_open_panel`.\n"
-            f"4. When writing and running a visual GUI program (e.g. Python tkinter or pygame simulation) so Cliff can see it live, "
-            f"write a clean self-contained script (prefer standard-library `tkinter` or verify `pygame` is installed) and launch it "
-            f"detached in the background (`nohup python3 /path/to/script.py >/tmp/jac_gui.log 2>&1 & sleep 0.5`) so the shell tool returns immediately.\n"
-            f"5. If the voice frontend misheard the user (e.g. answered 'capital' when the user asked 'currency') and no tool is needed, "
-            f"simply reply with the brief, accurate correction in 1 sentence so the voice frontend speaks it immediately.\n"
-            f"6. Once you have the real tool result (or direct correction), reply with a crisp, factual 1-2 sentence summary (no markdown) "
+            f"3. For files/folders use `jac__list_dir`, `jac__read_file`, `jac__edit_file`, or `jac__write_file` (never `mcp__filesystem__*`). For JAC tabs use `jac__ui_open_panel`.\n"
+            f"4. When writing or restarting a visual GUI program (e.g. Python tkinter or pygame simulation) so Cliff can see it live, "
+            f"use bracket pattern `pkill -f '[s]cript_name.py' || true` (so `pkill -f` never kills its own shell!) and launch detached "
+            f"(`nohup python3 /path/to/script_name.py >/tmp/jac_gui.log 2>&1 & sleep 0.4; echo started`).\n"
+            f"5. For PCB / schematic / circuit design: first ensure the PCB toolkit is loaded via `jac__ui_open_panel(panel='pcb')` (if `jac__pcb_build_circuit` isn't already in your tools), then actually build the board with `jac__pcb_build_circuit(reset=true, components=[...], wires=[...], auto_layout=true, add_gnd_pour=true, auto_route=true)` and verify with `jac__pcb_ee_sanity_check`.\n"
+            f"6. If the voice frontend misheard a pure factual question (e.g. answered 'Nvidia' for 'NASDAQ') and no tool is needed, reply with the accurate 1-sentence correction.\n"
+            f"7. Once you have the real tool result (or direct correction), reply with a crisp, factual 1-2 sentence summary (no markdown, no code blocks) "
             f"so the voice frontend can speak it naturally."
         )
 
@@ -716,9 +733,14 @@ def main() -> int:
             parsed = parse_duplex_tool_call(g2_raw)
             if parsed is not None:
                 fn_name, fn_args = parsed
+                task.tools_called += 1
                 call_id = f"vcall_{uuid.uuid4().hex[:12]}"
                 task.waiting_call_id = call_id
                 task.waiting_call_name = fn_name
+                if fn_name == "jac__ui_open_panel" and isinstance(fn_args.get("panel"), str):
+                    p_lbl = fn_args["panel"].strip()
+                    if p_lbl and p_lbl not in open_panels:
+                        open_panels.append(p_lbl)
                 task.messages.append({
                     "role": "assistant",
                     "content": _strip_special_and_think(g2_raw),
@@ -737,8 +759,29 @@ def main() -> int:
                 })
                 return
 
-            # No tool call -> final factual summary ready for Plato to speak!
+            # Anti-bluff guard: if this task was routed to TOOL/THINK (include_tools=True), zero tools
+            # were called yet, and the model didn't ask a clarifying question, force it to invoke the real tool!
             summary = _strip_special_and_think(g2_raw)
+            if (
+                task.include_tools
+                and task.tools_called == 0
+                and not task.nudged_for_tool
+                and "?" not in summary
+            ):
+                task.nudged_for_tool = True
+                print(f"[gear2] Anti-bluff re-step (0 tools called yet): {summary[:140]!r}", file=sys.stderr, flush=True)
+                task.messages.append({"role": "assistant", "content": summary})
+                task.messages.append({
+                    "role": "user",
+                    "content": (
+                        "You did not invoke any `<tool_call>` yet — nothing was actually executed. "
+                        "Call the real tool now (e.g. `jac__pcb_build_circuit`, `jac__ui_open_panel`, `jac__write_file`, or `jac__run_shell`) to perform the action."
+                    ),
+                })
+                step_gear2()
+                return
+
+            # No tool call -> final factual summary ready for Plato to speak!
             finish_gear2_with_summary(summary, ok=True)
 
         def _build_gear2_messages(extra_req: str) -> tuple[str, list[dict[str, Any]]]:
@@ -797,7 +840,7 @@ def main() -> int:
 
         def route_completed_turn(lt_text: str, lt_ts: float) -> None:
             """Ask resident Qwen4-35B-A3B (op=3, ~240 ms, zero regexes) whether this turn is DONE, CORRECT, TOOL, or THINK."""
-            if not lt_text.strip() or lt_ts <= last_routed_transcript_ts[0]:
+            if len(lt_text.strip()) < 5 or lt_ts <= last_routed_transcript_ts[0]:
                 return
             last_routed_transcript_ts[0] = lt_ts
             with latest_transcript_lock:
@@ -956,7 +999,7 @@ def main() -> int:
                     and not rt.state.is_speaking
                 )
                 if (
-                    lt_text.strip()
+                    len(lt_text.strip()) >= 5
                     and lt_ts > last_preempt_transcript_ts[0]
                     and lt_ts > last_routed_transcript_ts[0]
                     and (now_m - lt_ts) <= 12.0
