@@ -321,6 +321,7 @@ class Gear2Task:
     max_steps: int = 16
     use_thinking: bool = False
     include_tools: bool = True
+    injected_delegate: bool = True
     tools_called: int = 0
     nudged_for_tool: bool = False
 
@@ -379,9 +380,9 @@ def main() -> int:
             f"4. When writing or restarting a visual GUI program (e.g. Python tkinter or pygame simulation) so Cliff can see it live, "
             f"use bracket pattern `pkill -f '[s]cript_name.py' || true` (so `pkill -f` never kills its own shell!) and launch detached "
             f"(`nohup python3 /path/to/script_name.py >/tmp/jac_gui.log 2>&1 & sleep 0.4; echo started`).\n"
-            f"5. For PCB / schematic / circuit design: first ensure the PCB toolkit is loaded via `jac__ui_open_panel(panel='pcb')` (if `jac__pcb_build_circuit` isn't already in your tools), then actually build the board with `jac__pcb_build_circuit(reset=true, components=[...], wires=[...], auto_layout=true, add_gnd_pour=true, auto_route=true)` and verify with `jac__pcb_ee_sanity_check`.\n"
-            f"6. If the voice frontend misheard a pure factual question (e.g. answered 'Nvidia' for 'NASDAQ') and no tool is needed, reply with the accurate 1-sentence correction.\n"
-            f"7. Once you have the real tool result (or direct correction), reply with a crisp, factual 1-2 sentence summary (no markdown, no code blocks) "
+            f"5. For PCB / schematic / circuit design: first ensure the PCB toolkit is loaded via `jac__ui_open_panel(panel='pcb')` (if `jac__pcb_build_circuit` isn't already in your tools), then actually build the board with `jac__pcb_build_circuit(reset=true, components=[...], wires=[...], auto_layout=true, add_gnd_pour=true, auto_route=true)` (always assign explicit `ref` designators like `'U1'`, `'U2'`, `'J1'`, `'R1'`, `'C1'` on every component and use those exact refs in `wires`) and verify with `jac__pcb_ee_sanity_check`.\n"
+            f"6. For pure conversational / factual QA (when tools are disabled), answer directly and accurately in 1-3 natural spoken sentences (no markdown, no bullet lists).\n"
+            f"7. Once you have the real tool result (or direct answer), reply with a crisp, factual 1-2 sentence summary (no markdown, no code blocks) "
             f"so the voice frontend can speak it naturally."
         )
 
@@ -658,10 +659,12 @@ def main() -> int:
 
         def finish_gear2_with_summary(summary: str, *, ok: bool = True) -> None:
             """Speak Gear-2's crisp summary directly via Kokoro (never reading code aloud!) and
-            sync both the tool result and assistant summary into Gear-1's KV cache in zero time."""
+            sync the assistant reply (plus tool result when delegated) into Gear-1's KV cache in zero time."""
+            prev_task = active_g2[0]
             active_g2[0] = None
             clean_sum = _clean_spoken_summary(summary) or ("Done." if ok else "The tool failed.")
-            rt.inject_tool_event("result done" if ok else "result failed", clean_sum)
+            if prev_task is None or prev_task.injected_delegate:
+                rt.inject_tool_event("result done" if ok else "result failed", clean_sum)
             rt.inject_zero_time_message("assistant", f"<think></think>{clean_sum}")
             now_t = time.monotonic()
             with latest_transcript_lock:
@@ -674,7 +677,9 @@ def main() -> int:
             emit({"type": "assistant_delta", "delta": clean_sum})
             emit({"type": "assistant_done", "text": clean_sum})
             if tts:
-                speak_chunk(clean_sum, is_turn_audio=True)
+                sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", clean_sum) if s.strip()]
+                for s_chunk in (sents or [clean_sum]):
+                    speak_chunk(s_chunk, is_turn_audio=True)
 
         audio_q: queue.Queue[np.ndarray] = queue.Queue()
 
@@ -835,6 +840,7 @@ def main() -> int:
                 messages=msgs,
                 use_thinking=use_thinking,
                 include_tools=include_tools,
+                injected_delegate=inject_delegate_call,
             )
             step_gear2()
 
@@ -939,29 +945,17 @@ def main() -> int:
                     utext = str(cmsg.get("text") or "").strip()
                     if utext:
                         flush_audio(notify_barge_in=False)
-                        user_text_counter[0] += 1
+                        if rt.state.is_open or rt.state.is_speaking:
+                            rt.abort_open_turn()
+                        now_t = time.monotonic()
+                        utt_speech_start_ts[0] = now_t
                         with latest_transcript_lock:
-                            now_t = time.monotonic()
                             latest_transcript[0] = utext
                             latest_transcript[1] = now_t
                             dialogue_log.append(("user", utext, now_t))
+                            if len(dialogue_log) > 24:
+                                del dialogue_log[:-24]
                         transcript_event.set()
-                        rt.inject_user_text(user_text_counter[0], utext)
-                        ev0 = rt.open_assistant_reply()
-                        if ev0.turn_finished:
-                            if tts and text_buf:
-                                speak_chunk("".join(text_buf), is_turn_audio=True)
-                                text_buf.clear()
-                            if turn_started[0]:
-                                turn_started[0] = False
-                                full = "".join(turn_full_text)
-                                turn_full_text.clear()
-                                if full.strip():
-                                    with latest_transcript_lock:
-                                        dialogue_log.append(("assistant", full.strip(), time.monotonic()))
-                                emit({"type": "assistant_done", "text": full})
-                                last_assistant_done_ts[0] = time.monotonic()
-                                pending_route_deadline[0] = time.monotonic() + 0.05
                 elif ctype == "tool_response":
                     t_id = str(cmsg.get("id") or "")
                     t_name = str(cmsg.get("name") or "")
@@ -1048,35 +1042,20 @@ def main() -> int:
                             include_tools=True,
                         )
                     elif pre_dec == "CHAT":
-                        # Pure conversation/QA: if Gear-1 is already speaking at 80 ms, let it finish naturally
-                        # (post-turn router will still check CORRECT for mishears!). If Gear-1 hesitated (silent), wake it!
-                        gear1_opened = (
-                            (utt_speech_start_ts[0] > 0.0 and last_assistant_open_ts[0] >= utt_speech_start_ts[0] - 0.15)
-                            or rt.state.is_open
-                            or rt.state.is_speaking
+                        # Answer directly via 150ms DFlash2 op=3 on Whisper's verified transcript (instead of letting
+                        # 3-bit mSBC audio guess "Nashville" for "NASDAQ" or "Nevada" for "NVIDIA"!), while syncing
+                        # Gear-1's KV cache so live 80 ms CausalAudioYieldHead barge-in stays 100% active!
+                        pending_route_deadline[0] = 0.0
+                        user_has_spoken[0] = False
+                        quiet_after_speech[0] = 0
+                        user_text_counter[0] += 1
+                        rt.inject_user_text(user_text_counter[0], lt_text)
+                        start_gear2_delegation(
+                            lt_text,
+                            inject_delegate_call=False,
+                            use_thinking=False,
+                            include_tools=False,
                         )
-                        if not gear1_opened:
-                            last_unanswered_wake_ts[0] = lt_ts
-                            user_has_spoken[0] = False
-                            quiet_after_speech[0] = 0
-                            user_text_counter[0] += 1
-                            print(f"[duplex] CHAT wakeup -> inject_user_text #{user_text_counter[0]}: {lt_text!r}", file=sys.stderr, flush=True)
-                            rt.inject_user_text(user_text_counter[0], lt_text)
-                            ev0 = rt.open_assistant_reply()
-                            if ev0.turn_finished or not rt.state.is_speaking:
-                                if tts and text_buf:
-                                    speak_chunk("".join(text_buf), is_turn_audio=True)
-                                    text_buf.clear()
-                                if turn_started[0]:
-                                    turn_started[0] = False
-                                    full = "".join(turn_full_text)
-                                    turn_full_text.clear()
-                                    if full.strip():
-                                        with latest_transcript_lock:
-                                            dialogue_log.append(("assistant", full.strip(), time.monotonic()))
-                                    emit({"type": "assistant_done", "text": full})
-                                    last_assistant_done_ts[0] = time.monotonic()
-                                    pending_route_deadline[0] = time.monotonic() + 0.05
 
             # 2. Post-turn accuracy check (`DONE` vs `CORRECT` vs missed `TOOL`/`THINK`) after Gear-1 finishes a spoken reply
             if pending_route_deadline[0] > 0.0 and active_g2[0] is None and not rt.state.is_open and not rt.state.is_speaking:
@@ -1137,8 +1116,8 @@ def main() -> int:
                     quiet_after_speech[0] += 1
                 speech_chunks.append(scaled)
                 silence_run += 1
-                if silence_run >= 9 or len(speech_chunks) >= 150:
-                    if has_user_asr and active_voice_frames >= 5 and len(speech_chunks) >= 8:
+                if silence_run >= 6 or len(speech_chunks) >= 150:
+                    if has_user_asr and active_voice_frames >= 4 and len(speech_chunks) >= 7:
                         user_asr_q.put(np.concatenate(speech_chunks))
                     speech_chunks.clear()
                     active_voice_frames = 0
@@ -1151,15 +1130,13 @@ def main() -> int:
                     pre_roll.pop(0)
             was_talking = is_talking
 
-            # Block Gear-1 from jumping in mid-sentence while the user is actively speaking
-            # (wait for >=3 quiet frames = 240 ms pause after last syllable; fallback-open at 480 ms if suppressed).
-            allow_open = (not is_talking) and (not user_has_spoken[0] or quiet_after_speech[0] >= 3)
-            force_open = (not is_talking) and user_has_spoken[0] and (quiet_after_speech[0] >= 6)
-
+            # Keep 80 ms Nemotron + CausalAudioYieldHead live on every frame for instant mid-sentence
+            # barge-in, while holding `allow_turn_open=False` so 3-bit Bluetooth mSBC never blurts
+            # blind guesses ("Nashville", "Nevada", "I can't") before Whisper's 480 ms transcript lands!
             frame_count += 1
             t_step = time.perf_counter()
             ef = streamer.push_80ms(torch.from_numpy(scaled))
-            ev = rt.step_audio_frame(ef, allow_turn_open=allow_open, force_open_if_suppressed=force_open)
+            ev = rt.step_audio_frame(ef, allow_turn_open=False, force_open_if_suppressed=False)
             if rt.state.is_speaking:
                 user_has_spoken[0] = False
                 quiet_after_speech[0] = 0
