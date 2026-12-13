@@ -135,6 +135,7 @@ class DuplexSessionState:
     is_open: bool = False
     is_speaking: bool = False
     yield_consumed: bool = False
+    suppressed_open: bool = False
     fusion_history: Optional[torch.Tensor] = None       # [1, <=37, 1024]
     yield_audio_buf: list[torch.Tensor] = field(default_factory=list)  # last 38 raw 1024-dim frames
     yield_hidden_buf: list[torch.Tensor] = field(default_factory=list) # last 38 thinker 2048-dim h states
@@ -250,6 +251,7 @@ class DesktopDuplexRuntime:
         st = self.state
         st.is_open = True
         st.is_speaking = True
+        st.suppressed_open = False
         hdr_ids = (
             [IM_START_ID]
             + self.tokenizer.encode("assistant\n", add_special_tokens=False)
@@ -286,7 +288,13 @@ class DesktopDuplexRuntime:
         self.inject_zero_time_message("user", tool_response_text)
 
     @torch.no_grad()
-    def step_audio_frame(self, enc_frame_1024: torch.Tensor) -> FrameEvent:
+    def step_audio_frame(
+        self,
+        enc_frame_1024: torch.Tensor,
+        *,
+        allow_turn_open: bool = True,
+        force_open_if_suppressed: bool = False,
+    ) -> FrameEvent:
         """Advance full-duplex session by one 80 ms Nemotron frame (`[1024]`)."""
         st = self.state
         f_idx = st.frame_idx
@@ -344,6 +352,7 @@ class DesktopDuplexRuntime:
             st.yield_consumed = True
             st.is_open = False
             st.is_speaking = False
+            st.suppressed_open = False
             st.prev_token_id = PAD_TOKEN_ID
             st.active_tokens.clear()
             if self.on_talker_flush:
@@ -355,9 +364,23 @@ class DesktopDuplexRuntime:
 
         # While listening (not in an open assistant turn), only <|im_start|> or <tool_call> can open a turn;
         # ignore any stray non-PAD token so it never leaks into speech or PLE state.
-        if not st.is_open and nxt_tok not in (PAD_TOKEN_ID, IM_START_ID, TOOL_CALL_ID):
-            nxt_tok = PAD_TOKEN_ID
-            ev.token_id = PAD_TOKEN_ID
+        if not st.is_open:
+            if nxt_tok not in (PAD_TOKEN_ID, IM_START_ID, TOOL_CALL_ID):
+                nxt_tok = PAD_TOKEN_ID
+                ev.token_id = PAD_TOKEN_ID
+            elif nxt_tok in (IM_START_ID, TOOL_CALL_ID):
+                if not allow_turn_open:
+                    # User is still actively mid-sentence — keep encoding their speech into KV
+                    # instead of interrupting them prematurely (e.g. guessing "capital" before "currency"!).
+                    st.suppressed_open = True
+                    nxt_tok = PAD_TOKEN_ID
+                    ev.token_id = PAD_TOKEN_ID
+                else:
+                    st.suppressed_open = False
+            elif force_open_if_suppressed and st.suppressed_open and allow_turn_open:
+                st.suppressed_open = False
+                nxt_tok = IM_START_ID
+                ev.token_id = IM_START_ID
 
         st.prev_token_id = nxt_tok
         if nxt_tok == PAD_TOKEN_ID:

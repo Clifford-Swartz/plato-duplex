@@ -91,14 +91,14 @@ QA_VOICE_SYSTEM_PROMPT = (
 # Model-driven Gear-2 router prompt (zero regexes!): runs on resident Qwen4-35B-A3B via op=3
 # in ~60 ms once per completed turn to decide DONE vs TOOL vs THINK with full context awareness.
 ROUTER_SYSTEM_PROMPT = (
-    "You are the action router for JAC, a local Pop!_OS Linux desktop & electrical engineering assistant "
+    "You are the action and accuracy router for JAC, a local Pop!_OS Linux desktop & electrical engineering assistant "
     "with tools for shell, files, code execution, web/weather search, browser, PCB/schematic/CAD panels, "
     "Microchip datasheets, and an MCU simulator.\n"
-    "Inspect the recent voice conversation below (note: speech recognition may have minor typos like 'PyCon' for 'Python'). "
-    "Look at the user's latest request and the voice assistant's immediate reply.\n"
+    "Inspect the recent voice conversation below (note: speech recognition may have minor phonetic typos like 'PyCon' for 'Python'). "
+    "Compare what the User actually asked against what the Voice Assistant just replied.\n"
     "Reply with ONLY ONE word:\n"
-    "- DONE: the voice reply already fully and accurately answered the user (general knowledge, chit-chat, or a direct explanation that needs no tools).\n"
-    "- TOOL: requires running a local tool, fetching live/current info (weather, web, files, folders, git, system state), opening a UI panel, or fulfilling an unfinished promise to check/open/run something.\n"
+    "- DONE: the Voice Assistant reply already accurately and directly answered the User's actual question (e.g. correct general knowledge, chit-chat, or explanation that needs no tools).\n"
+    "- TOOL: requires running a local tool, fetching live/current info (weather, web, files, folders, git, system state), opening a UI panel, fulfilling an unfinished promise to check/open/run something, OR correcting the Voice Assistant because it misheard the User or answered a different question than asked (e.g. answered 'capital' when the User asked 'currency', or ignored a User correction).\n"
     "- THINK: requires writing/editing/debugging code or scripts, building a simulation/app, PCB/schematic/circuit/firmware/MCU design, datasheet analysis, or multi-step engineering work."
 )
 
@@ -294,7 +294,9 @@ def main() -> int:
             f"4. When writing and running a visual GUI program (e.g. Python tkinter or pygame simulation) so Cliff can see it live, "
             f"write a clean self-contained script (prefer standard-library `tkinter` or verify `pygame` is installed) and launch it "
             f"detached in the background (`nohup python3 /path/to/script.py >/tmp/jac_gui.log 2>&1 & sleep 0.5`) so the shell tool returns immediately.\n"
-            f"5. Once you have the real tool result, reply with a crisp, factual 1-2 sentence summary (no markdown) "
+            f"5. If the voice frontend misheard the user (e.g. answered 'capital' when the user asked 'currency') and no tool is needed, "
+            f"simply reply with the brief, accurate correction in 1 sentence so the voice frontend speaks it immediately.\n"
+            f"6. Once you have the real tool result (or direct correction), reply with a crisp, factual 1-2 sentence summary (no markdown) "
             f"so the voice frontend can speak it naturally."
         )
 
@@ -670,7 +672,8 @@ def main() -> int:
                 else:
                     merged.append({"role": role, "content": txt})
             clean_extra = extra_req.strip()
-            # Drop trailing Gear-1 placeholder ack before checking clean_extra so we never duplicate the user turn
+            # If the last turn in dialogue_log is Gear-1's placeholder/misheard reply, pop it so
+            # Gear-2 answers the user's actual latest utterance cleanly without confusion.
             while merged and merged[-1]["role"] != "user":
                 merged.pop()
             if clean_extra:
@@ -754,6 +757,8 @@ def main() -> int:
         pre_roll: list[np.ndarray] = []  # 3-frame (240ms) pre-roll so Whisper never chops first syllable!
         speech_chunks: list[np.ndarray] = []
         silence_run = 0
+        user_has_spoken = [False]
+        quiet_after_speech = [0]
         last_status_state = "listening"
         running = True
 
@@ -845,8 +850,8 @@ def main() -> int:
             if not running:
                 break
 
-            # Model-driven Qwen4 DONE/TOOL/THINK router: runs once per completed turn as soon as Whisper transcript lands
-            if pending_route_deadline[0] > 0.0 and active_g2[0] is None and not rt.state.is_speaking:
+            # Model-driven Qwen4 DONE/TOOL/THINK router: wait until closing <|im_end|> frame is committed (`not rt.state.is_open`)
+            if pending_route_deadline[0] > 0.0 and active_g2[0] is None and not rt.state.is_open and not rt.state.is_speaking:
                 now_m = time.monotonic()
                 with latest_transcript_lock:
                     lt_text, lt_ts = str(latest_transcript[0]), float(latest_transcript[1])
@@ -855,7 +860,7 @@ def main() -> int:
                     pending_route_deadline[0] = 0.0
                     if unrouted:
                         route_completed_turn(lt_text, lt_ts)
-            elif active_g2[0] is None and not rt.state.is_speaking and last_assistant_done_ts[0] > 0.0:
+            elif active_g2[0] is None and not rt.state.is_open and not rt.state.is_speaking and last_assistant_done_ts[0] > 0.0:
                 now_m = time.monotonic()
                 if (now_m - last_assistant_done_ts[0]) <= 3.5:
                     with latest_transcript_lock:
@@ -886,6 +891,8 @@ def main() -> int:
             is_talking = (not muted_flag.is_set()) and (eff_rms >= 0.010)
 
             if is_talking:
+                user_has_spoken[0] = True
+                quiet_after_speech[0] = 0
                 if not was_talking and not rt.state.is_speaking:
                     transcript_event.clear()
                     emit({"type": "user_speech_start", "rms": round(eff_rms, 4)})
@@ -894,6 +901,8 @@ def main() -> int:
                 speech_chunks.append(scaled)
                 silence_run = 0
             elif speech_chunks:
+                if user_has_spoken[0]:
+                    quiet_after_speech[0] += 1
                 speech_chunks.append(scaled)
                 silence_run += 1
                 if silence_run >= 6 or len(speech_chunks) >= 120:
@@ -902,15 +911,25 @@ def main() -> int:
                     speech_chunks.clear()
                     silence_run = 0
             else:
+                if user_has_spoken[0]:
+                    quiet_after_speech[0] += 1
                 pre_roll.append(scaled)
                 if len(pre_roll) > 3:
                     pre_roll.pop(0)
             was_talking = is_talking
 
+            # Block Gear-1 from jumping in mid-sentence while the user is actively speaking
+            # (wait for >=3 quiet frames = 240 ms pause after last syllable; fallback-open at 480 ms if suppressed).
+            allow_open = (not is_talking) and (not user_has_spoken[0] or quiet_after_speech[0] >= 3)
+            force_open = (not is_talking) and user_has_spoken[0] and (quiet_after_speech[0] >= 6)
+
             frame_count += 1
             t_step = time.perf_counter()
             ef = streamer.push_80ms(torch.from_numpy(scaled))
-            ev = rt.step_audio_frame(ef)
+            ev = rt.step_audio_frame(ef, allow_turn_open=allow_open, force_open_if_suppressed=force_open)
+            if rt.state.is_speaking:
+                user_has_spoken[0] = False
+                quiet_after_speech[0] = 0
             step_ms = (time.perf_counter() - t_step) * 1000.0
             if step_ms > 78.0:
                 print(f"[duplex slow] f={frame_count} step={step_ms:.1f}ms rms={eff_rms:.3f}", file=sys.stderr, flush=True)

@@ -448,24 +448,26 @@ def run_live_mic(
         was_talking = False
         speech_chunks: list[np.ndarray] = []
         silence_run = 0
+        user_has_spoken = False
+        quiet_after_speech = 0
         while True:
             chunk = audio_q.get()
             while audio_q.qsize() > 6:
                 chunk = audio_q.get_nowait()
             raw_rms = float(np.sqrt(np.mean(chunk ** 2)))
-            # Gentle noise gate + AirPods gain normalization toward training RMS (~0.06)
-            if raw_rms < 0.0008:
-                scaled = np.zeros_like(chunk)
-            else:
-                scaled = np.tanh(chunk * mic_gain)
+            scaled = np.clip(chunk * mic_gain, -0.98, 0.98)
             eff_rms = float(np.sqrt(np.mean(scaled ** 2)))
-            is_talking = eff_rms >= 0.012
+            is_talking = eff_rms >= 0.010
             if is_talking:
+                user_has_spoken = True
+                quiet_after_speech = 0
                 if not was_talking and not rt.state.is_speaking:
                     print(f"\n[mic hearing speech rms={eff_rms:.3f}...]", flush=True)
                 speech_chunks.append(scaled)
                 silence_run = 0
             elif speech_chunks:
+                if user_has_spoken:
+                    quiet_after_speech += 1
                 speech_chunks.append(scaled)
                 silence_run += 1
                 # After ~0.48s pause (6 frames), send captured utterance to background CPU Whisper
@@ -474,12 +476,21 @@ def run_live_mic(
                         user_asr_q.put(np.concatenate(speech_chunks))
                     speech_chunks.clear()
                     silence_run = 0
+            else:
+                if user_has_spoken:
+                    quiet_after_speech += 1
             was_talking = is_talking
+
+            allow_open = (not is_talking) and (not user_has_spoken or quiet_after_speech >= 3)
+            force_open = (not is_talking) and user_has_spoken and (quiet_after_speech >= 6)
 
             frame_count += 1
             t_step = time.perf_counter()
             ef = streamer.push_80ms(torch.from_numpy(scaled))
-            ev = rt.step_audio_frame(ef)
+            ev = rt.step_audio_frame(ef, allow_turn_open=allow_open, force_open_if_suppressed=force_open)
+            if rt.state.is_speaking:
+                user_has_spoken = False
+                quiet_after_speech = 0
             step_ms = (time.perf_counter() - t_step) * 1000.0
             if frame_count % 40 == 0 and not rt.state.is_speaking:
                 print(
