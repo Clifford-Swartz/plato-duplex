@@ -228,8 +228,8 @@ def main() -> int:
     cwd = str(start_cmd.get("cwd") or str(Path.home()))
     open_panels = start_cmd.get("open_panels") or ["Chat"]
     gear2_tools = _normalize_tools_for_template(start_cmd.get("tools") or [])
-    yield_threshold = float(start_cmd.get("yield_threshold", 0.25))
-    mic_gain = float(start_cmd.get("mic_gain", 2.5))
+    yield_threshold = max(0.35, float(start_cmd.get("yield_threshold", 0.38)))
+    mic_gain = float(start_cmd.get("mic_gain", 2.0))
     greet = bool(start_cmd.get("greet", True))
     recent_history: list[dict[str, Any]] = list(start_cmd.get("history") or [])
 
@@ -451,6 +451,15 @@ def main() -> int:
         rt.on_talker_token = on_token
         rt.on_talker_flush = lambda: flush_audio(notify_barge_in=True)
         rt.is_talker_playing = is_talker_playing
+
+        # Pre-warm ROCm AOTriton / MIOpen kernels BEFORE opening the live mic so frame 1
+        # never stalls for 2s and drops the user's opening words!
+        streamer = NemotronLiveStreamer(encoder, device)
+        rt.prefill_system_prompt(build_voice_system_blocks(recent_history))
+        _z = torch.zeros(FRAME_SAMPLES, dtype=torch.float32)
+        for _ in range(2):
+            rt.step_audio_frame(streamer.push_80ms(_z))
+        streamer.reset()
         rt.prefill_system_prompt(build_voice_system_blocks(recent_history))
 
         # --- Local Gear-2 (`op == 3`) Tool-Calling State Machine ---
@@ -578,11 +587,11 @@ def main() -> int:
         if greet and tts:
             speak_chunk("Plato voice is ready.", is_turn_audio=False)
 
-        streamer = NemotronLiveStreamer(encoder, device)
         emit({"type": "status", "state": "listening", "rms": 0.0, "step_ms": 0.0})
 
         frame_count = 0
         was_talking = False
+        pre_roll: list[np.ndarray] = []  # 3-frame (240ms) pre-roll so Whisper never chops first syllable!
         speech_chunks: list[np.ndarray] = []
         silence_run = 0
         last_status_state = "listening"
@@ -679,26 +688,30 @@ def main() -> int:
                 chunk = audio_q.get(timeout=0.15)
             except queue.Empty:
                 continue
+            dropped = 0
             while audio_q.qsize() > 6:
                 chunk = audio_q.get_nowait()
+                dropped += 1
+            if dropped:
+                print(f"[duplex warn] dropped {dropped} audio frames (queue backpressure)", file=sys.stderr, flush=True)
 
             if muted_flag.is_set():
                 scaled = np.zeros_like(chunk)
                 raw_rms = 0.0
             else:
                 raw_rms = float(np.sqrt(np.mean(chunk ** 2)))
-                if raw_rms < 0.0008:
-                    scaled = np.zeros_like(chunk)
-                else:
-                    scaled = np.tanh(chunk * mic_gain)
+                # Clean linear gain (no hard zero-gate clicks or tanh consonant distortion on AirPods mSBC!)
+                scaled = np.clip(chunk * mic_gain, -0.98, 0.98)
 
             eff_rms = float(np.sqrt(np.mean(scaled ** 2)))
-            is_talking = (not muted_flag.is_set()) and (eff_rms >= 0.012)
+            is_talking = (not muted_flag.is_set()) and (eff_rms >= 0.010)
 
             if is_talking:
                 if not was_talking and not rt.state.is_speaking:
                     transcript_event.clear()
                     emit({"type": "user_speech_start", "rms": round(eff_rms, 4)})
+                if not speech_chunks and pre_roll:
+                    speech_chunks.extend(pre_roll)
                 speech_chunks.append(scaled)
                 silence_run = 0
             elif speech_chunks:
@@ -709,6 +722,10 @@ def main() -> int:
                         user_asr_q.put(np.concatenate(speech_chunks))
                     speech_chunks.clear()
                     silence_run = 0
+            else:
+                pre_roll.append(scaled)
+                if len(pre_roll) > 3:
+                    pre_roll.pop(0)
             was_talking = is_talking
 
             frame_count += 1
@@ -716,6 +733,8 @@ def main() -> int:
             ef = streamer.push_80ms(torch.from_numpy(scaled))
             ev = rt.step_audio_frame(ef)
             step_ms = (time.perf_counter() - t_step) * 1000.0
+            if step_ms > 78.0:
+                print(f"[duplex slow] f={frame_count} step={step_ms:.1f}ms rms={eff_rms:.3f}", file=sys.stderr, flush=True)
 
             if ev.gear2_tool_call:
                 pending_ack_deadline[0] = 0.0
