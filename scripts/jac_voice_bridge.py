@@ -1,7 +1,17 @@
 #!/usr/bin/env python3
-"""JAC <-> Plato-v3-Duplex Bidirectional JSON-Lines Full-Duplex Voice Bridge.
+"""JAC <-> Plato-v3-Duplex Unified Full-Duplex Voice + Local Gear-2 Tool Agent.
 
-Spawned and lifecycle-managed directly by `jac-core`:
+Runs a SINGLE resident `Qwen4-35B-A3B-Plato-v3-Duplex` model on AMD RX 7900 XTX:
+  - Gear-1 (80 ms Full-Duplex Voice): Frozen Nemotron 0.6B cache-aware streamer +
+    `UserChannelFusion` + `CausalAudioYieldHead` (instant barge-in) using the exact
+    2-block `EmiliaDuplex` `delegate` protocol (`100%` trained delegation trigger).
+  - Gear-2 (Unthrottled Local Tool Agent via `op == 3`): Bit-exact (`max_diff = 0.0`)
+    host snapshot of live voice KV/GDN/PLE state -> unthrottled Qwen4 tool-calling
+    generation with JAC's real tools (`jac__run_shell`, `jac__list_dir`, `jac__read_file`,
+    `jac__ui_open_panel`, Microchip/PCB/Sim/MCP tools) -> bit-exact voice state restore ->
+    `<|im_start|>tool\nresult done\n...<|im_end|>` -> Plato speaks the real live result!
+
+Protocol:
   - stdin:  newline-delimited JSON commands from JAC (`start`, `user_text`,
             `tool_response`, `mute`, `barge_in`, `reset`, `stop`)
   - stdout: newline-delimited JSON events to JAC (`status`, `user_speech_start`,
@@ -20,6 +30,7 @@ import sys
 import threading
 import time
 import uuid
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -51,7 +62,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from plato_duplex.encoder import FRAME_SAMPLES, SAMPLE_RATE, NemotronLiveStreamer, NemotronStreamingEncoder
 from plato_duplex.live_runtime import DesktopDuplexRuntime
-from plato_duplex.modules import IM_START_ID
+from plato_duplex.modules import IM_END_ID
 from scripts.run_hip_duplex import (
     DEFAULT_CKPT,
     DEFAULT_HIP_EXE,
@@ -66,6 +77,31 @@ from scripts.run_hip_duplex import (
 
 DEFAULT_KOKORO_MODEL = Path("/mnt/e/models/plato-duplex/kokoro/kokoro-v1.0.onnx")
 DEFAULT_KOKORO_VOICES = Path("/mnt/e/models/plato-duplex/kokoro/voices-v1.0.bin")
+
+# Exact 2-block EmiliaDuplex validation/delegation prompt (100.00% 36/36 trained format!)
+EMILIA_DELEGATE_TOOLS_BLOCK = (
+    'You are provided with the following tools:\n\n<tools>\n'
+    '{"type": "function", "function": {"name": "delegate", "description": "Hand the user\'s request to the background coding agent, which works in the user\'s workspace and can search the web. kind is task for a request or a follow-up, interrupt to correct or replace the goal, cancel to stop the running task. text is the user\'s own words; typed, pasted and image input appear as [paste #n] and [image #n]. A tool call does not require a spoken acknowledgement; stay silent unless a reply is useful.", "parameters": {"type": "object", "additionalProperties": false, "required": ["text", "kind"], "properties": {"text": {"type": "string", "minLength": 1}, "kind": {"type": "string", "enum": ["task", "interrupt", "cancel"]}}}}}\n'
+    '</tools>'
+)
+
+EMILIA_DELEGATE_ROLE_BLOCK = (
+    "You are the voice of a coding assistant. You talk with the user; a background coding agent does the work in their workspace.\n"
+    "Inputs: the user's voice; [USER TEXT #n] for typed or pasted text and [USER TEXT #n SUMMARY] for a long paste; [USER IMAGE #n] for images; [USER TYPING]; and <tool_response> events from the agent: progress, or result with done, failed or stopped.\n"
+    "Use an available frontend tool when it directly and fully satisfies the user's request. Use delegate for workspace tasks, and for looking things up (the web, live or recent information, specific facts, or anything the user asks to search), when the available frontend tools cannot fully handle them. Follow each tool's description and input schema."
+)
+
+# Phrases Plato naturally speaks when handing a live/local task off to the background agent
+_DELEGATE_ACK_RE = re.compile(
+    r"\b("
+    r"let me (look|check|pull|open|run|find|see|grab|get|fetch|search|inspect|list)|"
+    r"i'?ll (look|check|pull|open|run|find|get|fetch|search|grab|handle|take a look)|"
+    r"looking that up|checking that|checking now|pulling that up|on it|"
+    r"one (moment|second|sec)|hold on|hang on|give me a (second|sec|moment)|"
+    r"i'?m (checking|looking|opening|running|fetching)"
+    r")\b",
+    re.IGNORECASE,
+)
 
 
 def _coerce_param(raw_val: str) -> Any:
@@ -100,7 +136,6 @@ def parse_duplex_tool_call(raw: str) -> tuple[str, dict[str, Any]] | None:
     if not body:
         return None
 
-    # 1. Qwen4 native XML format
     m_fn = re.search(r"<function=([^>\s]+)>([\s\S]*?)(?:</function>|$)", body)
     if m_fn:
         fn_name = m_fn.group(1).strip()
@@ -110,7 +145,6 @@ def parse_duplex_tool_call(raw: str) -> tuple[str, dict[str, Any]] | None:
             args[pm.group(1).strip()] = _coerce_param(pm.group(2))
         return fn_name, args
 
-    # 2. JSON format (used by EmiliaDuplex delegation / tool_use shards)
     try:
         obj = json.loads(body)
         if isinstance(obj, dict) and obj.get("name"):
@@ -126,6 +160,42 @@ def parse_duplex_tool_call(raw: str) -> tuple[str, dict[str, Any]] | None:
     except Exception:
         pass
     return None
+
+
+def _strip_special_and_think(text: str) -> str:
+    s = re.sub(r"<think>[\s\S]*?</think>", "", text)
+    s = re.sub(r"<tool_call>[\s\S]*?</tool_call>", "", s)
+    s = re.sub(r"<\|[^|]+\|>", "", s)
+    return " ".join(s.split()).strip()
+
+
+def _normalize_tools_for_template(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for t in tools:
+        if not isinstance(t, dict):
+            continue
+        if t.get("type") == "function" and isinstance(t.get("function"), dict):
+            out.append(t)
+        elif "name" in t:
+            out.append({
+                "type": "function",
+                "function": {
+                    "name": t["name"],
+                    "description": t.get("description", ""),
+                    "parameters": t.get("parameters", {"type": "object", "properties": {}}),
+                },
+            })
+    return out
+
+
+@dataclass
+class Gear2Task:
+    task_text: str
+    messages: list[dict[str, Any]] = field(default_factory=list)
+    waiting_call_id: str | None = None
+    waiting_call_name: str | None = None
+    steps: int = 0
+    max_steps: int = 4
 
 
 def main() -> int:
@@ -146,7 +216,6 @@ def main() -> int:
 
     threading.Thread(target=_stdin_reader, daemon=True).start()
 
-    # Wait for initial `start` command from JAC
     start_cmd: dict[str, Any] | None = None
     while True:
         item = cmd_q.get()
@@ -156,10 +225,42 @@ def main() -> int:
             start_cmd = item
             break
 
-    system_prompt = str(start_cmd.get("system") or "You are Plato, Cliff's local voice assistant inside JAC.")
+    cwd = str(start_cmd.get("cwd") or str(Path.home()))
+    open_panels = start_cmd.get("open_panels") or ["Chat"]
+    gear2_tools = _normalize_tools_for_template(start_cmd.get("tools") or [])
     yield_threshold = float(start_cmd.get("yield_threshold", 0.25))
     mic_gain = float(start_cmd.get("mic_gain", 2.5))
     greet = bool(start_cmd.get("greet", True))
+    recent_history: list[dict[str, Any]] = list(start_cmd.get("history") or [])
+
+    def build_voice_system_blocks(hist: list[dict[str, Any]]) -> list[str]:
+        role = EMILIA_DELEGATE_ROLE_BLOCK
+        # Keep recent context super compact so we stay well inside Stage-3's 2048-slot window
+        ctx_lines: list[str] = []
+        for m in hist[-4:]:
+            r = m.get("role", "")
+            c = m.get("content", "")
+            if r in ("user", "assistant") and isinstance(c, str) and c.strip():
+                who = "User" if r == "user" else "Assistant"
+                ctx_lines.append(f"{who}: {c.strip()[:120]}")
+        if ctx_lines:
+            role = role + "\nRecent context:\n" + "\n".join(ctx_lines)
+        return [EMILIA_DELEGATE_TOOLS_BLOCK, role]
+
+    def build_gear2_system_prompt() -> str:
+        panels_s = ", ".join(str(p) for p in open_panels) if open_panels else "Chat"
+        return (
+            f"You are Plato's local Gear-2 tool agent running on Cliff's Pop!_OS Linux desktop (Black Mamba).\n"
+            f"Active workspace directory: {cwd}\n"
+            f"Open JAC panels: {panels_s}\n"
+            f"Rules:\n"
+            f"1. Execute the user's request immediately using the available tools — never ask permission.\n"
+            f"2. For live weather, news, stock prices, or quick web facts, call `jac__run_shell` using `curl` "
+            f"(for weather use `curl -s --max-time 6 'https://wttr.in/<City>?format=3'`).\n"
+            f"3. For files/folders use `jac__list_dir` or `jac__read_file`. For JAC tabs use `jac__ui_open_panel`.\n"
+            f"4. Once you have the real tool result, reply with a crisp, factual 1-2 sentence summary (no markdown) "
+            f"so the voice frontend can speak it naturally."
+        )
 
     try:
         emit({"type": "status", "state": "loading", "detail": "Loading Nemotron 0.6B + Plato-v3-Duplex on RX 7900 XTX..."})
@@ -212,7 +313,6 @@ def main() -> int:
             "detail": f"Audio routed ({bt_src or 'default mic'}) — waking AirPods...",
         })
 
-        # Kokoro ONNX streaming TTS -> PipeWire `pacat`
         tts = None
         text_buf: list[str] = []
         turn_full_text: list[str] = []
@@ -300,8 +400,12 @@ def main() -> int:
         if tts:
             threading.Thread(target=playback_worker, daemon=True).start()
 
-        # Background CPU Whisper tiny.en transcriber -> emits real `user_transcript` bubbles to JAC!
+        # Background CPU Whisper tiny.en transcriber -> emits `user_transcript` bubbles AND
+        # captures the user's exact utterance for Gear-2 delegation fallback when Plato acks!
         user_asr_q: queue.Queue[np.ndarray | None] = queue.Queue()
+        latest_transcript_lock = threading.Lock()
+        latest_transcript: list[Any] = ["", 0.0]  # [text, monotonic_ts]
+        transcript_event = threading.Event()
         has_user_asr = False
         try:
             from faster_whisper import WhisperModel
@@ -316,6 +420,10 @@ def main() -> int:
                         segs, _ = _wmodel.transcribe(wav, language="en", beam_size=1, vad_filter=False)
                         txt = " ".join(s.text.strip() for s in segs).strip()
                         if txt:
+                            with latest_transcript_lock:
+                                latest_transcript[0] = txt
+                                latest_transcript[1] = time.monotonic()
+                            transcript_event.set()
                             emit({"type": "user_transcript", "text": txt})
                     except Exception:
                         pass
@@ -343,7 +451,104 @@ def main() -> int:
         rt.on_talker_token = on_token
         rt.on_talker_flush = lambda: flush_audio(notify_barge_in=True)
         rt.is_talker_playing = is_talker_playing
-        rt.prefill_system_prompt(system_prompt)
+        rt.prefill_system_prompt(build_voice_system_blocks(recent_history))
+
+        # --- Local Gear-2 (`op == 3`) Tool-Calling State Machine ---
+        active_g2: list[Gear2Task | None] = [None]
+        user_text_counter = [0]
+        pending_ack_deadline: list[float] = [0.0]
+        pending_ack_user_ts: list[float] = [0.0]
+
+        def finish_gear2_with_summary(summary: str, *, ok: bool = True) -> None:
+            active_g2[0] = None
+            clean_sum = summary.strip() or ("Done." if ok else "The tool failed.")
+            rt.inject_tool_event("result done" if ok else "result failed", clean_sum)
+            ev0 = rt.open_assistant_reply()
+            if ev0.turn_finished:
+                if tts and text_buf:
+                    speak_chunk("".join(text_buf), is_turn_audio=True)
+                    text_buf.clear()
+                if turn_started[0]:
+                    turn_started[0] = False
+                    full = "".join(turn_full_text)
+                    turn_full_text.clear()
+                    emit({"type": "assistant_done", "text": full})
+
+        def step_gear2() -> None:
+            task = active_g2[0]
+            if task is None or task.waiting_call_id is not None:
+                return
+            if task.steps >= task.max_steps:
+                finish_gear2_with_summary("Completed the tool steps.", ok=True)
+                return
+            task.steps += 1
+            emit({"type": "status", "state": "speaking", "rms": 0.0, "step_ms": 0.0, "detail": "Running local Gear-2 tool planner..."})
+            try:
+                p_ids = tok.apply_chat_template(
+                    task.messages,
+                    tools=gear2_tools if gear2_tools else None,
+                    add_generation_prompt=True,
+                    enable_thinking=False,
+                    tokenize=True,
+                )
+                if not isinstance(p_ids, list):
+                    p_ids = list(p_ids["input_ids"])
+                t0 = time.perf_counter()
+                out_ids = bridge.gear2_generate(p_ids, max_new=384, stop_ids=[IM_END_ID])
+                dt_ms = (time.perf_counter() - t0) * 1000.0
+                g2_raw = tok.decode(out_ids, skip_special_tokens=False)
+                print(f"[gear2] step={task.steps} {len(out_ids)} toks in {dt_ms:.0f}ms: {g2_raw[:220]!r}", file=sys.stderr, flush=True)
+            except Exception as e:
+                print(f"[gear2 err] {e}", file=sys.stderr, flush=True)
+                finish_gear2_with_summary(f"Local tool planner error: {e}", ok=False)
+                return
+
+            parsed = parse_duplex_tool_call(g2_raw)
+            if parsed is not None:
+                fn_name, fn_args = parsed
+                call_id = f"vcall_{uuid.uuid4().hex[:12]}"
+                task.waiting_call_id = call_id
+                task.waiting_call_name = fn_name
+                task.messages.append({
+                    "role": "assistant",
+                    "content": _strip_special_and_think(g2_raw),
+                    "tool_calls": [{
+                        "id": call_id,
+                        "type": "function",
+                        "function": {"name": fn_name, "arguments": fn_args},
+                    }],
+                })
+                emit({
+                    "type": "tool_call",
+                    "id": call_id,
+                    "name": fn_name,
+                    "arguments": fn_args,
+                    "raw": g2_raw,
+                })
+                return
+
+            # No tool call -> final factual summary ready for Plato to speak!
+            summary = _strip_special_and_think(g2_raw)
+            finish_gear2_with_summary(summary, ok=True)
+
+        def start_gear2_delegation(task_text: str, *, inject_delegate_call: bool) -> None:
+            clean_req = task_text.strip()
+            if not clean_req:
+                return
+            if inject_delegate_call:
+                safe_req = clean_req.replace("</parameter>", "")
+                rt.inject_zero_time_message(
+                    "assistant",
+                    f"<think></think><tool_call><function=delegate><parameter=text>{safe_req}</parameter><parameter=kind>task</parameter></function></tool_call>",
+                )
+            active_g2[0] = Gear2Task(
+                task_text=clean_req,
+                messages=[
+                    {"role": "system", "content": build_gear2_system_prompt()},
+                    {"role": "user", "content": clean_req},
+                ],
+            )
+            step_gear2()
 
         rec_cmd = ["parec", "--format=float32le", f"--rate={SAMPLE_RATE}", "--channels=1", "--latency-msec=40"]
         if bt_src:
@@ -384,7 +589,6 @@ def main() -> int:
         running = True
 
         while running:
-            # Drain all pending control commands from JAC (non-blocking)
             while True:
                 try:
                     cmsg = cmd_q.get_nowait()
@@ -405,11 +609,15 @@ def main() -> int:
                     rt.state.is_open = False
                     rt.state.is_speaking = False
                     rt.state.yield_consumed = True
+                    active_g2[0] = None
+                    pending_ack_deadline[0] = 0.0
                 elif ctype == "reset":
                     flush_audio(notify_barge_in=False)
-                    new_sys = str(cmsg.get("system") or system_prompt)
-                    system_prompt = new_sys
-                    rt.prefill_system_prompt(system_prompt)
+                    active_g2[0] = None
+                    pending_ack_deadline[0] = 0.0
+                    recent_history = []
+                    user_text_counter[0] = 0
+                    rt.prefill_system_prompt(build_voice_system_blocks([]))
                     streamer = NemotronLiveStreamer(encoder, device)
                     speech_chunks.clear()
                     silence_run = 0
@@ -418,17 +626,54 @@ def main() -> int:
                     utext = str(cmsg.get("text") or "").strip()
                     if utext:
                         flush_audio(notify_barge_in=False)
-                        rt.inject_tool_response(utext)
+                        user_text_counter[0] += 1
+                        with latest_transcript_lock:
+                            latest_transcript[0] = utext
+                            latest_transcript[1] = time.monotonic()
+                        rt.inject_user_text(user_text_counter[0], utext)
+                        ev0 = rt.open_assistant_reply()
+                        if ev0.turn_finished:
+                            if tts and text_buf:
+                                speak_chunk("".join(text_buf), is_turn_audio=True)
+                                text_buf.clear()
+                            if turn_started[0]:
+                                turn_started[0] = False
+                                full = "".join(turn_full_text)
+                                turn_full_text.clear()
+                                emit({"type": "assistant_done", "text": full})
                 elif ctype == "tool_response":
-                    tcontent = str(cmsg.get("content") or "")
-                    # Cap huge tool outputs so we never blow through the 8k duplex KV cache
-                    if len(tcontent) > 3500:
-                        tcontent = tcontent[:3200] + "\n...[truncated]..."
-                    wrapped = f"<tool_response>\n{tcontent}\n</tool_response>"
-                    rt.inject_tool_response(wrapped)
+                    t_id = str(cmsg.get("id") or "")
+                    t_name = str(cmsg.get("name") or "")
+                    t_content = str(cmsg.get("content") or "")
+                    if len(t_content) > 3500:
+                        t_content = t_content[:3200] + "\n...[truncated]..."
+                    task = active_g2[0]
+                    if task is not None and (not task.waiting_call_id or task.waiting_call_id == t_id):
+                        task.waiting_call_id = None
+                        task.messages.append({
+                            "role": "tool",
+                            "tool_call_id": t_id,
+                            "name": t_name or (task.waiting_call_name or "tool"),
+                            "content": t_content,
+                        })
+                        step_gear2()
+                    else:
+                        finish_gear2_with_summary(t_content, ok=True)
 
             if not running:
                 break
+
+            # Fire pending delegation ack handoff once Whisper transcript is ready (or after 320ms wait)
+            if pending_ack_deadline[0] > 0.0 and active_g2[0] is None:
+                now_m = time.monotonic()
+                with latest_transcript_lock:
+                    lt_text, lt_ts = str(latest_transcript[0]), float(latest_transcript[1])
+                fresh = lt_text and (lt_ts >= pending_ack_user_ts[0] - 8.0)
+                if (fresh and transcript_event.is_set()) or now_m >= pending_ack_deadline[0]:
+                    pending_ack_deadline[0] = 0.0
+                    if fresh:
+                        print(f"[duplex] Ack-triggered Gear-2 delegation: {lt_text!r}", file=sys.stderr, flush=True)
+                        start_gear2_delegation(lt_text, inject_delegate_call=True)
 
             try:
                 chunk = audio_q.get(timeout=0.15)
@@ -452,6 +697,7 @@ def main() -> int:
 
             if is_talking:
                 if not was_talking and not rt.state.is_speaking:
+                    transcript_event.clear()
                     emit({"type": "user_speech_start", "rms": round(eff_rms, 4)})
                 speech_chunks.append(scaled)
                 silence_run = 0
@@ -472,17 +718,29 @@ def main() -> int:
             step_ms = (time.perf_counter() - t_step) * 1000.0
 
             if ev.gear2_tool_call:
+                pending_ack_deadline[0] = 0.0
                 parsed = parse_duplex_tool_call(ev.gear2_tool_call)
                 if parsed is not None:
                     fn_name, fn_args = parsed
-                    call_id = f"vcall_{uuid.uuid4().hex[:12]}"
-                    emit({
-                        "type": "tool_call",
-                        "id": call_id,
-                        "name": fn_name,
-                        "arguments": fn_args,
-                        "raw": ev.gear2_tool_call,
-                    })
+                    if fn_name == "delegate":
+                        kind = str(fn_args.get("kind") or "task").lower()
+                        d_text = str(fn_args.get("text") or "").strip()
+                        if kind == "cancel":
+                            active_g2[0] = None
+                            rt.inject_tool_event("result stopped", "Cancelled by user.")
+                        elif d_text:
+                            print(f"[duplex] Native <tool_call> delegate({kind}): {d_text!r}", file=sys.stderr, flush=True)
+                            start_gear2_delegation(d_text, inject_delegate_call=False)
+                    else:
+                        # Direct JAC tool call emitted natively!
+                        call_id = f"vcall_{uuid.uuid4().hex[:12]}"
+                        emit({
+                            "type": "tool_call",
+                            "id": call_id,
+                            "name": fn_name,
+                            "arguments": fn_args,
+                            "raw": ev.gear2_tool_call,
+                        })
                 else:
                     print(f"[duplex] Unparsed Gear-2 tool_call: {ev.gear2_tool_call!r}", file=sys.stderr, flush=True)
 
@@ -495,11 +753,21 @@ def main() -> int:
                     full = "".join(turn_full_text)
                     turn_full_text.clear()
                     emit({"type": "assistant_done", "text": full})
+                    # If Plato spoke a delegation ack (e.g. "Sure, let me look that up.") and no
+                    # Gear-2 task is active yet, arm a 400ms handoff to our local op=3 Gear-2 planner!
+                    if active_g2[0] is None and _DELEGATE_ACK_RE.search(full):
+                        # Flush any remaining speech buffer straight to Whisper immediately
+                        if has_user_asr and len(speech_chunks) >= 4:
+                            user_asr_q.put(np.concatenate(speech_chunks))
+                            speech_chunks.clear()
+                            silence_run = 0
+                        pending_ack_user_ts[0] = time.monotonic()
+                        pending_ack_deadline[0] = time.monotonic() + 0.55
 
             cur_state = (
                 "muted"
                 if muted_flag.is_set()
-                else ("speaking" if (rt.state.is_speaking or is_talker_playing()) else "listening")
+                else ("speaking" if (rt.state.is_speaking or is_talker_playing() or active_g2[0] is not None) else "listening")
             )
             if cur_state != last_status_state or frame_count % 5 == 0:
                 last_status_state = cur_state

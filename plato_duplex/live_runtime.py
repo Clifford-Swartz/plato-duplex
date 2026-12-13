@@ -95,6 +95,28 @@ class LlamaBridgeClient:
         last_h = np.frombuffer(h_raw, dtype=np.float32).copy()
         return tok_id, top_logit, pad_logit, last_h
 
+    def gear2_generate(
+        self,
+        prompt_ids: list[int],
+        *,
+        max_new: int = 384,
+        stop_ids: list[int] | None = None,
+    ) -> list[int]:
+        """Unthrottled Gear-2 text/tool generation (`op == 3`) on the exact same resident weights,
+        preserving the live 80 ms voice KV/GDN/PLE state bit-exact."""
+        assert self.proc.stdin and self.proc.stdout
+        stops = stop_ids if stop_ids is not None else [IM_END_ID]
+        hdr = struct.pack("<IIII", 3, len(prompt_ids), int(max_new), len(stops))
+        s_bytes = np.asarray(stops, dtype=np.int32).tobytes() if stops else b""
+        p_bytes = np.asarray(prompt_ids, dtype=np.int32).tobytes() if prompt_ids else b""
+        self.proc.stdin.write(hdr + s_bytes + p_bytes)
+        self.proc.stdin.flush()
+        (n_out,) = struct.unpack("<I", self.proc.stdout.read(4))
+        if n_out == 0:
+            return []
+        raw = self.proc.stdout.read(n_out * 4)
+        return np.frombuffer(raw, dtype=np.int32).tolist()
+
     def close(self) -> None:
         if self.proc.poll() is None:
             try:
@@ -171,14 +193,19 @@ class DesktopDuplexRuntime:
             self.state.fusion_history = cat[:, -keep:]
 
     @torch.no_grad()
-    def prefill_system_prompt(self, system_text: str) -> None:
+    def prefill_system_prompt(self, system_text: str | list[str]) -> None:
+        """Prefill one or more `<|im_start|>system\n...<|im_end|>` blocks (matches EmiliaDuplex
+        2-block `[tools_block, role_block]` delegation prompt token-for-token!)."""
         self.bridge.reset_kv()
         self.state = DuplexSessionState()
-        ids = (
-            [IM_START_ID]
-            + self.tokenizer.encode("system\n" + system_text, add_special_tokens=False)
-            + [IM_END_ID]
-        )
+        blocks = [system_text] if isinstance(system_text, str) else list(system_text)
+        ids: list[int] = []
+        for blk in blocks:
+            ids.extend(
+                [IM_START_ID]
+                + self.tokenizer.encode("system\n" + blk, add_special_tokens=False)
+                + [IM_END_ID]
+            )
         emb = self._embed(ids)
         zeros = torch.zeros_like(emb)
         closed = torch.zeros((1, len(ids)), dtype=torch.bool, device=self.device)
@@ -187,11 +214,13 @@ class DesktopDuplexRuntime:
         self.bridge.step_batch(ids, fused[0].cpu().numpy())
 
     @torch.no_grad()
-    def inject_tool_response(self, tool_response_text: str) -> None:
-        """Zero-time injection of `<tool_response>` or typed user text (`kind == 'in'`)."""
+    def inject_zero_time_message(self, role: str, content: str) -> None:
+        """Zero-time injection (`kind == 'in'`, closed=False, user=0) of any chat turn:
+        - `role="tool"`, `content="progress\n..."` or `"result done\n..."` (exact EmiliaDuplex!)
+        - `role="user"`, `content="[USER TEXT #1]\n..."` (exact EmiliaDuplex typed text!)"""
         ids = (
             [IM_START_ID]
-            + self.tokenizer.encode("user\n" + tool_response_text, add_special_tokens=False)
+            + self.tokenizer.encode(f"{role}\n{content}", add_special_tokens=False)
             + [IM_END_ID]
         )
         emb = self._embed(ids)
@@ -200,6 +229,61 @@ class DesktopDuplexRuntime:
         fused, z = self.heads.fusion(emb, zeros, closed, history=self.state.fusion_history)
         self._push_fusion_history(z)
         self.bridge.step_batch(ids, fused[0].cpu().numpy())
+
+    @torch.no_grad()
+    def inject_tool_event(self, status_header: str, body: str) -> None:
+        """Exact EmiliaDuplex `<|im_start|>tool\n{status_header}\n{body}<|im_end|>` injection
+        (`status_header` in `'progress'`, `'result done'`, `'result failed'`, `'result stopped'`)."""
+        self.inject_zero_time_message("tool", f"{status_header}\n{body}")
+
+    @torch.no_grad()
+    def inject_user_text(self, text_idx: int, text: str) -> None:
+        """Exact EmiliaDuplex `<|im_start|>user\n[USER TEXT #{n}]\n{text}<|im_end|>` injection."""
+        self.inject_zero_time_message("user", f"[USER TEXT #{text_idx}]\n{text}")
+
+    @torch.no_grad()
+    def open_assistant_reply(self) -> FrameEvent:
+        """Zero-time open of an assistant spoken turn (`<|im_start|>assistant\n<think></think>`)
+        right after injecting `<|im_start|>tool\nresult done\n...` or `[USER TEXT #n]`.
+        Returns the first spoken piece immediately; subsequent tokens stream on 80 ms frames
+        with full live `CausalAudioYieldHead` barge-in active!"""
+        st = self.state
+        st.is_open = True
+        st.is_speaking = True
+        hdr_ids = (
+            [IM_START_ID]
+            + self.tokenizer.encode("assistant\n", add_special_tokens=False)
+            + [248068, 248069]  # <think></think>
+        )
+        st.active_tokens = list(hdr_ids)
+        emb = self._embed(hdr_ids)
+        zeros = torch.zeros_like(emb)
+        closed = torch.zeros((1, len(hdr_ids)), dtype=torch.bool, device=self.device)
+        fused, z = self.heads.fusion(emb, zeros, closed, history=st.fusion_history)
+        self._push_fusion_history(z)
+        first_tok, _, _, _ = self.bridge.step_batch(hdr_ids, fused[0].cpu().numpy())
+        st.prev_token_id = first_tok
+        ev = FrameEvent(frame_idx=st.frame_idx, token_id=IM_START_ID)
+        if first_tok in (IM_END_ID, PAD_TOKEN_ID):
+            st.is_speaking = False
+            st.active_tokens.clear()
+            if first_tok == PAD_TOKEN_ID:
+                st.is_open = False
+            else:
+                ev.turn_finished = True
+            return ev
+        st.active_tokens.append(first_tok)
+        piece = self.tokenizer.decode([first_tok], skip_special_tokens=True)
+        if piece:
+            ev.text_piece = piece
+            if self.on_talker_token:
+                self.on_talker_token(piece)
+        return ev
+
+    @torch.no_grad()
+    def inject_tool_response(self, tool_response_text: str) -> None:
+        """Back-compat wrapper for zero-time user/tool injection."""
+        self.inject_zero_time_message("user", tool_response_text)
 
     @torch.no_grad()
     def step_audio_frame(self, enc_frame_1024: torch.Tensor) -> FrameEvent:
@@ -291,7 +375,7 @@ class DesktopDuplexRuntime:
                 btok, _, _, _ = self.bridge.step_batch([st.prev_token_id], f_b[0].cpu().numpy())
                 st.prev_token_id = btok
                 tool_toks.append(btok)
-                if btok in (self.tool_end_id, IM_END_ID, PAD_TOKEN_ID):
+                if btok in (IM_END_ID, PAD_TOKEN_ID):
                     break
             ev.gear2_tool_call = self.tokenizer.decode(tool_toks, skip_special_tokens=False)
             if st.prev_token_id == IM_END_ID:
@@ -326,7 +410,7 @@ class DesktopDuplexRuntime:
                         bt2, _, _, _ = self.bridge.step_batch([st.prev_token_id], fb2[0].cpu().numpy())
                         st.prev_token_id = bt2
                         tool_toks.append(bt2)
-                        if bt2 in (self.tool_end_id, IM_END_ID, PAD_TOKEN_ID):
+                        if bt2 in (IM_END_ID, PAD_TOKEN_ID):
                             break
                     ev.gear2_tool_call = self.tokenizer.decode(tool_toks, skip_special_tokens=False)
                     if st.prev_token_id == IM_END_ID:
