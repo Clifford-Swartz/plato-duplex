@@ -94,7 +94,7 @@ PRE_ROUTER_SYSTEM_PROMPT = (
     "You are the gear-shift router for JAC, a local Pop!_OS Linux desktop & electrical engineering assistant "
     "with tools for shell, files, code execution, web/weather search, browser, PCB/schematic/CAD panels, "
     "Microchip datasheets, and an MCU simulator.\n"
-    "Look at the User's latest spoken request below (note: speech recognition may have minor phonetic typos like 'PyCon' for 'Python').\n"
+    "Look at the User's latest spoken request below (note: speech recognition may have minor phonetic typos like 'PyCon' for 'Python', or 'Watch'/'Once' for 'What's', e.g. 'Watch the capital of France' means 'What's the capital of France').\n"
     "Reply with ONLY ONE word:\n"
     "- CHAT: general knowledge, conversation, greetings, or conceptual explanations that require NO local tools, NO live web/weather/file lookup, NO UI panel action, and NO writing/running code.\n"
     "- TOOL: requires running a local tool, fetching live/current info (weather, web search, files, folders, git, system state), or opening/controlling a UI panel.\n"
@@ -374,7 +374,7 @@ def main() -> int:
             f"Rules:\n"
             f"1. Execute the user's request immediately using `<tool_call>` — NEVER ask permission and NEVER claim you built a PCB, wrote/edited a file, ran a command, or opened a panel unless you actually invoked the `<tool_call>` in this turn and received its tool result.\n"
             f"2. For live weather, news, stock prices, or quick web facts, call `jac__run_shell` using `curl` "
-            f"(for weather use `curl -s --max-time 6 'https://wttr.in/<City>?format=3'`).\n"
+            f"(for weather ALWAYS replace spaces in city names with `+`, e.g. `curl -s --max-time 6 'https://wttr.in/Los+Angeles?format=3'`).\n"
             f"3. For files/folders use `jac__list_dir`, `jac__read_file`, `jac__edit_file`, or `jac__write_file` (never `mcp__filesystem__*`). For JAC tabs use `jac__ui_open_panel`.\n"
             f"4. When writing or restarting a visual GUI program (e.g. Python tkinter or pygame simulation) so Cliff can see it live, "
             f"use bracket pattern `pkill -f '[s]cript_name.py' || true` (so `pkill -f` never kills its own shell!) and launch detached "
@@ -853,6 +853,8 @@ def main() -> int:
                 print(f"[router err] {e}", file=sys.stderr, flush=True)
                 return
             if decision == "CORRECT":
+                # Immediately cut off any misheard Gear-1 audio still playing in AirPods before speaking the correction!
+                flush_audio(notify_barge_in=False)
                 start_gear2_delegation(lt_text, inject_delegate_call=True, use_thinking=False, include_tools=False)
             elif decision in ("TOOL", "THINK"):
                 start_gear2_delegation(lt_text, inject_delegate_call=True, use_thinking=(decision == "THINK"), include_tools=True)
@@ -1026,7 +1028,10 @@ def main() -> int:
                         user_has_spoken[0] = False
                         quiet_after_speech[0] = 0
                         # Stop any in-progress 12.5 tok/s Gear-1 babble cleanly
-                        already_acked = turn_started[0] and len("".join(turn_full_text).split()) >= 2
+                        already_acked = (
+                            (turn_started[0] and len("".join(turn_full_text).split()) >= 2)
+                            or (utt_speech_start_ts[0] > 0.0 and last_assistant_open_ts[0] >= utt_speech_start_ts[0] - 0.1)
+                        )
                         if rt.state.is_open or rt.state.is_speaking or turn_started[0]:
                             flush_audio(notify_barge_in=False)
                             rt.abort_open_turn()
