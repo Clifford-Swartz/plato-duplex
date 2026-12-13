@@ -240,8 +240,9 @@ def run_live_mic(
 
     # Optional Kokoro ONNX streaming TTS playback via native PipeWire `pacat` (instant <1ms kill on barge-in!)
     tts = None
-    tts_q: queue.Queue[str | None] = queue.Queue()
+    tts_q: queue.Queue[tuple[str, bool] | None] = queue.Queue()
     stop_play = threading.Event()
+    tts_turn_active = threading.Event()
     play_proc_lock = threading.Lock()
     play_proc: list[subprocess.Popen | None] = [None]
     text_buf: list[str] = []
@@ -264,6 +265,7 @@ def run_live_mic(
 
     def flush_audio():
         stop_play.set()
+        tts_turn_active.clear()
         text_buf.clear()
         while not tts_q.empty():
             try:
@@ -273,24 +275,36 @@ def run_live_mic(
         _kill_active_play()
         print("\n[BARGE-IN] Stopped speaking — listening!", flush=True)
 
-    def speak_chunk(text: str):
+    def speak_chunk(text: str, *, is_turn_audio: bool = True):
         if tts and text.strip():
             stop_play.clear()
-            tts_q.put(text.strip())
+            if is_turn_audio:
+                tts_turn_active.set()
+            tts_q.put((text.strip(), is_turn_audio))
+
+    def is_talker_playing() -> bool:
+        return tts_turn_active.is_set()
 
     def playback_worker():
         while True:
-            text = tts_q.get()
-            if text is None:
+            item = tts_q.get()
+            if item is None:
                 break
+            text, is_turn_audio = item
             if stop_play.is_set():
+                if tts_q.empty():
+                    tts_turn_active.clear()
                 continue
             try:
                 samples, sr = tts.create(text, voice="af_heart", speed=1.05, lang="en-us")
             except Exception as e:
                 print(f"[tts err] {e}", file=sys.stderr)
+                if tts_q.empty():
+                    tts_turn_active.clear()
                 continue
             if stop_play.is_set():
+                if tts_q.empty():
+                    tts_turn_active.clear()
                 continue
             pcm = np.clip(samples, -0.98, 0.98).astype(np.float32).tobytes()
             cmd = ["pacat", "--playback", "--format=float32le", f"--rate={int(sr)}", "--channels=1", "--latency-msec=40"]
@@ -312,6 +326,8 @@ def run_live_mic(
                 with play_proc_lock:
                     if play_proc[0] is proc:
                         play_proc[0] = None
+                if tts_q.empty():
+                    tts_turn_active.clear()
 
     if tts:
         threading.Thread(target=playback_worker, daemon=True).start()
@@ -359,6 +375,7 @@ def run_live_mic(
 
     rt.on_talker_token = on_token
     rt.on_talker_flush = flush_audio_and_reset
+    rt.is_talker_playing = is_talker_playing
     rt.prefill_system_prompt(system_prompt)
 
     # Native PipeWire/PulseAudio 16 kHz f32le mono capture (verified live on AirPods Pro 2 mSBC!)
@@ -388,7 +405,7 @@ def run_live_mic(
 
     # Now that Bluetooth SCO is live, speak audible greeting into AirPods!
     if tts:
-        speak_chunk("Plato voice is ready.")
+        speak_chunk("Plato voice is ready.", is_turn_audio=False)
 
     # True cache-aware Nemotron 0.6B streamer (0.998 parity with batch, zero drift, ~23 ms/frame!)
     streamer = NemotronLiveStreamer(encoder, device)
@@ -401,7 +418,7 @@ def run_live_mic(
         silence_run = 0
         while True:
             chunk = audio_q.get()
-            while audio_q.qsize() > 2:
+            while audio_q.qsize() > 6:
                 chunk = audio_q.get_nowait()
             raw_rms = float(np.sqrt(np.mean(chunk ** 2)))
             # Gentle noise gate + AirPods gain normalization toward training RMS (~0.06)
@@ -412,7 +429,7 @@ def run_live_mic(
             eff_rms = float(np.sqrt(np.mean(scaled ** 2)))
             is_talking = eff_rms >= 0.012
             if is_talking:
-                if not was_talking and not rt.state.is_open:
+                if not was_talking and not rt.state.is_speaking:
                     print(f"\n[mic hearing speech rms={eff_rms:.3f}...]", flush=True)
                 speech_chunks.append(scaled)
                 silence_run = 0
@@ -432,7 +449,7 @@ def run_live_mic(
             ef = streamer.push_80ms(torch.from_numpy(scaled))
             ev = rt.step_audio_frame(ef)
             step_ms = (time.perf_counter() - t_step) * 1000.0
-            if frame_count % 40 == 0 and not rt.state.is_open:
+            if frame_count % 40 == 0 and not rt.state.is_speaking:
                 print(
                     f"  [listening f={frame_count:04d} | raw_rms={raw_rms:.4f} -> {eff_rms:.4f} | y={ev.yield_prob:.2f} | {step_ms:.1f}ms]",
                     flush=True,

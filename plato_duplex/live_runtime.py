@@ -135,6 +135,7 @@ class DesktopDuplexRuntime:
         device: str = "cpu",
         on_talker_token: Optional[Callable[[str], None]] = None,
         on_talker_flush: Optional[Callable[[], None]] = None,
+        is_talker_playing: Optional[Callable[[], bool]] = None,
     ):
         self.device = torch.device(device)
         self.tokenizer = tokenizer
@@ -143,6 +144,7 @@ class DesktopDuplexRuntime:
         self.yield_threshold = yield_threshold
         self.on_talker_token = on_talker_token
         self.on_talker_flush = on_talker_flush
+        self.is_talker_playing = is_talker_playing
         self.tool_end_id = int(tokenizer.convert_tokens_to_ids("</tool_call>"))
 
         ckpt = Path(ckpt_dir)
@@ -250,7 +252,10 @@ class DesktopDuplexRuntime:
         ev = FrameEvent(frame_idx=f_idx, token_id=nxt_tok, yield_prob=y_prob)
         st.yield_consumed = False
 
-        if st.is_speaking and not consumed and y_prob >= self.yield_threshold:
+        currently_speaking = st.is_speaking or (
+            bool(self.is_talker_playing()) if self.is_talker_playing is not None else False
+        )
+        if currently_speaking and not consumed and y_prob >= self.yield_threshold:
             ev.yield_fired = True
             st.yield_consumed = True
             st.is_open = False
@@ -348,10 +353,13 @@ class DesktopDuplexRuntime:
                 if self.on_talker_token:
                     self.on_talker_token(piece)
         elif nxt_tok == IM_END_ID:
-            if st.is_open:
-                st.is_open = False
+            # Keep `st.prev_token_id = IM_END_ID` AND `st.is_open = True` for one frame so the
+            # next frame feeds `<|im_end|>` into the model with `is_closed=False` and then closes
+            # `st.is_open = False` — matching `train.py` & `generate_audio_demos.py` 1-to-1!
+            if st.is_speaking:
+                st.is_speaking = False
+                st.active_tokens.clear()
                 ev.turn_finished = True
-            st.prev_token_id = PAD_TOKEN_ID
         else:
             st.active_tokens.append(nxt_tok)
             if nxt_tok not in (248068, 248069):
