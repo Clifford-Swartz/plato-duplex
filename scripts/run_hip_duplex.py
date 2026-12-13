@@ -248,6 +248,7 @@ def run_live_mic(
 
     # Optional Kokoro ONNX streaming TTS playback via native PipeWire `pacat` (instant <1ms kill on barge-in!)
     tts = None
+    tts_g2p = None
     tts_q: queue.Queue[tuple[str, bool] | None] = queue.Queue()
     stop_play = threading.Event()
     tts_turn_active = threading.Event()
@@ -258,7 +259,22 @@ def run_live_mic(
     if kokoro_model and kokoro_voices and kokoro_model.exists() and kokoro_voices.exists():
         from kokoro_onnx import Kokoro
         tts = Kokoro(str(kokoro_model), str(kokoro_voices))
-        print("[duplex] Kokoro ONNX streaming TTS enabled (voice=af_heart, native PipeWire pacat)", flush=True)
+        try:
+            from misaki import en as _misaki_en, espeak as _misaki_espeak
+            tts_g2p = _misaki_en.G2P(
+                trf=False,
+                british=False,
+                fallback=_misaki_espeak.EspeakFallback(british=False),
+            )
+            tts_g2p.lexicon.golds.update({
+                "Qwen": "kwˈɛn",
+                "qwen": "kwˈɛn",
+                "ROCm": "ɹˈɑk ˈɛm",
+                "rocm": "ɹˈɑk ˈɛm",
+            })
+            print("[duplex] Kokoro ONNX streaming TTS enabled (voice=af_heart, misaki G2P, native PipeWire pacat)", flush=True)
+        except Exception:
+            print("[duplex] Kokoro ONNX streaming TTS enabled (voice=af_heart, espeak-ng, native PipeWire pacat)", flush=True)
 
     def _kill_active_play():
         with play_proc_lock:
@@ -304,7 +320,15 @@ def run_live_mic(
                     tts_turn_active.clear()
                 continue
             try:
-                samples, sr = tts.create(text, voice="af_heart", speed=1.05, lang="en-us")
+                if tts_g2p is not None:
+                    ph, _ = tts_g2p(text)
+                    ph = (ph or "").strip()
+                    if ph:
+                        samples, sr = tts.create(ph, voice="af_heart", speed=1.05, is_phonemes=True)
+                    else:
+                        samples, sr = tts.create(text, voice="af_heart", speed=1.05, lang="en-us")
+                else:
+                    samples, sr = tts.create(text, voice="af_heart", speed=1.05, lang="en-us")
             except Exception as e:
                 print(f"[tts err] {e}", file=sys.stderr)
                 if tts_q.empty():

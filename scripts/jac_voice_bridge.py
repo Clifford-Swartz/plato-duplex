@@ -358,6 +358,7 @@ def main() -> int:
         })
 
         tts = None
+        tts_g2p = None
         text_buf: list[str] = []
         turn_full_text: list[str] = []
         turn_started = [False]
@@ -365,6 +366,21 @@ def main() -> int:
         if DEFAULT_KOKORO_MODEL.exists() and DEFAULT_KOKORO_VOICES.exists():
             from kokoro_onnx import Kokoro
             tts = Kokoro(str(DEFAULT_KOKORO_MODEL), str(DEFAULT_KOKORO_VOICES))
+            try:
+                from misaki import en as _misaki_en, espeak as _misaki_espeak
+                tts_g2p = _misaki_en.G2P(
+                    trf=False,
+                    british=False,
+                    fallback=_misaki_espeak.EspeakFallback(british=False),
+                )
+                tts_g2p.lexicon.golds.update({
+                    "Qwen": "kwˈɛn",
+                    "qwen": "kwˈɛn",
+                    "ROCm": "ɹˈɑk ˈɛm",
+                    "rocm": "ɹˈɑk ˈɛm",
+                })
+            except Exception as e:
+                print(f"[tts warn] misaki G2P unavailable, falling back to espeak-ng: {e}", file=sys.stderr, flush=True)
 
         def flush_audio(notify_barge_in: bool = True, yield_prob: float = 0.0) -> None:
             stop_play.set()
@@ -408,7 +424,15 @@ def main() -> int:
                         tts_turn_active.clear()
                     continue
                 try:
-                    samples, sr = tts.create(text, voice="af_heart", speed=1.05, lang="en-us")
+                    if tts_g2p is not None:
+                        ph, _ = tts_g2p(text)
+                        ph = (ph or "").strip()
+                        if ph:
+                            samples, sr = tts.create(ph, voice="af_heart", speed=1.05, is_phonemes=True)
+                        else:
+                            samples, sr = tts.create(text, voice="af_heart", speed=1.05, lang="en-us")
+                    else:
+                        samples, sr = tts.create(text, voice="af_heart", speed=1.05, lang="en-us")
                 except Exception as e:
                     print(f"[tts err] {e}", file=sys.stderr, flush=True)
                     if tts_q.empty():
