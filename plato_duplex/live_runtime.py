@@ -288,6 +288,26 @@ class DesktopDuplexRuntime:
         return ev
 
     @torch.no_grad()
+    def abort_open_turn(self) -> None:
+        """Cleanly close an in-progress Gear-1 voice turn (`<|im_end|>`) when pre-emptively
+        shifting into DFlash2 Gear-2 so no dangling assistant block remains in the voice KV cache."""
+        st = self.state
+        if st.is_open:
+            end_emb = self._embed([IM_END_ID])
+            zeros = torch.zeros_like(end_emb)
+            closed = torch.zeros((1, 1), dtype=torch.bool, device=self.device)
+            fused, z = self.heads.fusion(end_emb, zeros, closed, history=st.fusion_history)
+            self._push_fusion_history(z)
+            self.bridge.step_batch([IM_END_ID], fused[0].cpu().numpy())
+        st.is_open = False
+        st.is_speaking = False
+        st.suppressed_open = False
+        st.in_think = False
+        st.spoken_chars = ""
+        st.prev_token_id = PAD_TOKEN_ID
+        st.active_tokens.clear()
+
+    @torch.no_grad()
     def inject_tool_response(self, tool_response_text: str) -> None:
         """Back-compat wrapper for zero-time user/tool injection."""
         self.inject_zero_time_message("user", tool_response_text)

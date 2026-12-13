@@ -90,18 +90,27 @@ QA_VOICE_SYSTEM_PROMPT = (
 
 # Model-driven Gear-2 router prompt (zero regexes!): runs on resident Qwen4-35B-A3B via op=3
 # in ~60 ms once per completed turn to decide DONE vs TOOL vs THINK with full context awareness.
-ROUTER_SYSTEM_PROMPT = (
-    "You are the action and accuracy router for JAC, a local Pop!_OS Linux desktop & electrical engineering assistant "
+PRE_ROUTER_SYSTEM_PROMPT = (
+    "You are the gear-shift router for JAC, a local Pop!_OS Linux desktop & electrical engineering assistant "
     "with tools for shell, files, code execution, web/weather search, browser, PCB/schematic/CAD panels, "
     "Microchip datasheets, and an MCU simulator.\n"
-    "Inspect the recent voice conversation below (note: speech recognition may have minor phonetic typos like 'PyCon' for 'Python'). "
+    "Look at the User's latest spoken request below (note: speech recognition may have minor phonetic typos like 'PyCon' for 'Python').\n"
+    "Reply with ONLY ONE word:\n"
+    "- CHAT: general knowledge, conversation, greetings, or conceptual explanations that require NO local tools, NO live web/weather/file lookup, NO UI panel action, and NO writing/running code.\n"
+    "- TOOL: requires running a local tool, fetching live/current info (weather, web search, files, folders, git, system state), or opening/controlling a UI panel.\n"
+    "- THINK: requires writing/editing/debugging code or scripts, building/running a simulation or app, PCB/schematic/circuit/firmware/MCU design, datasheet analysis, or multi-step engineering work."
+)
+
+POST_ROUTER_SYSTEM_PROMPT = (
+    "You are the accuracy and action router for JAC, a local Pop!_OS Linux desktop & electrical engineering assistant "
+    "with tools for shell, files, code execution, web/weather search, browser, PCB/schematic/CAD panels, "
+    "Microchip datasheets, and an MCU simulator.\n"
     "Compare what the User actually asked against what the Voice Assistant just replied.\n"
     "Reply with ONLY ONE word:\n"
-    "- DONE: the Voice Assistant reply already accurately and directly answered the User's actual question (e.g. correct general knowledge, chit-chat, or explanation that needs no tools).\n"
-    "- CORRECT: the Voice Assistant misheard the User or answered a different general-knowledge question than asked (e.g. answered 'Nvidia' when asked 'NASDAQ', or 'capital' when asked 'currency', or ignored a User correction), and NO local computer/web tool is needed to fix the answer.\n"
-    "- TOOL: requires running a local tool, fetching live/current info (weather, web, files, folders, git, system state), opening a UI panel, or fulfilling an unfinished promise to check/open/run something.\n"
-    "- THINK: requires writing/editing/debugging code or scripts, building a simulation/app, PCB/schematic/circuit/firmware/MCU design, datasheet analysis, or multi-step engineering work.\n"
-    "If there is no Voice Assistant reply after the User's latest message, reply CORRECT, TOOL, or THINK (never DONE)."
+    "- DONE: the Voice Assistant reply already accurately and directly answered the User's actual question (needs no tools or correction).\n"
+    "- CORRECT: the Voice Assistant misheard the User or answered a different general-knowledge question than asked (e.g. answered 'Nvidia' when asked 'NASDAQ', or 'capital' when asked 'currency', or ignored a User correction), and NO local/web tool is needed to fix it.\n"
+    "- TOOL: requires running a local tool, fetching live/current info (weather, web, files, folders, git), opening a UI panel, or fulfilling an unfinished promise to check/open/run something.\n"
+    "- THINK: requires writing/editing/debugging code or scripts, building/running a simulation or app, PCB/schematic/circuit/firmware/MCU design, datasheet analysis, or multi-step engineering work."
 )
 
 
@@ -111,7 +120,8 @@ def classify_turn_with_qwen4(
     recent_turns: list[tuple[str, str]],
 ) -> tuple[str, float]:
     """Run a ~60-240 ms 1-word op=3 classification on the resident Qwen4-35B-A3B weights.
-    Returns (label in {'DONE', 'CORRECT', 'TOOL', 'THINK'}, elapsed_ms)."""
+    Uses PRE_ROUTER_SYSTEM_PROMPT ('CHAT'/'TOOL'/'THINK') when last turn is 'user',
+    and POST_ROUTER_SYSTEM_PROMPT ('DONE'/'CORRECT'/'TOOL'/'THINK') when last turn is 'assistant'."""
     lines: list[str] = []
     for role, txt in recent_turns[-6:]:
         tag = "User" if role == "user" else "Voice Assistant"
@@ -119,8 +129,11 @@ def classify_turn_with_qwen4(
     convo = "\n".join(lines).strip()
     if not convo:
         return "DONE", 0.0
+    is_pre = recent_turns[-1][0] == "user"
+    sys_p = PRE_ROUTER_SYSTEM_PROMPT if is_pre else POST_ROUTER_SYSTEM_PROMPT
+    default_lbl = "CHAT" if is_pre else "DONE"
     msgs = [
-        {"role": "system", "content": ROUTER_SYSTEM_PROMPT},
+        {"role": "system", "content": sys_p},
         {"role": "user", "content": convo},
     ]
     p_ids = tok.apply_chat_template(
@@ -135,14 +148,16 @@ def classify_turn_with_qwen4(
     out_ids = bridge.gear2_generate(p_ids, max_new=4, stop_ids=[IM_END_ID])
     dt_ms = (time.perf_counter() - t0) * 1000.0
     raw = _strip_special_and_think(tok.decode(out_ids, skip_special_tokens=False)).upper()
-    first = raw.split()[0].strip(".,:;!?\"'") if raw else "DONE"
+    first = raw.split()[0].strip(".,:;!?\"'") if raw else default_lbl
     if first.startswith("THINK"):
         return "THINK", dt_ms
     if first.startswith("TOOL"):
         return "TOOL", dt_ms
-    if first.startswith("CORR"):
+    if not is_pre and first.startswith("CORR"):
         return "CORRECT", dt_ms
-    return "DONE", dt_ms
+    if is_pre and first.startswith("CHAT"):
+        return "CHAT", dt_ms
+    return default_lbl, dt_ms
 
 
 def _coerce_param(raw_val: str) -> Any:
@@ -212,6 +227,23 @@ def _strip_special_and_think(text: str) -> str:
     s = re.sub(r"<tool_call>[\s\S]*?</tool_call>", "", s)
     s = re.sub(r"<\|[^|]+\|>", "", s)
     return " ".join(s.split()).strip()
+
+
+def _clean_spoken_summary(text: str) -> str:
+    """Strip code blocks and markdown so voice mode NEVER reads Python/Rust/C code aloud —
+    only the crisp 1-2 sentence human summary!"""
+    s = _strip_special_and_think(text)
+    s = re.sub(r"```[\s\S]*?```", " ", s)
+    if "```" in s:
+        s = s.split("```", 1)[0]
+    s = re.sub(r"`([^`]{1,48})`", r"\1", s)
+    s = s.replace("**", "").replace("__", "")
+    s = " ".join(s.split()).strip()
+    if len(s) > 360:
+        cut = s[:360]
+        last_p = max(cut.rfind(". "), cut.rfind("! "), cut.rfind("? "))
+        s = cut[: last_p + 1] if last_p >= 60 else (cut.rstrip() + ".")
+    return s
 
 
 def _trim_desc(desc: Any, limit: int) -> str:
@@ -604,27 +636,28 @@ def main() -> int:
         user_text_counter = [0]
         pending_route_deadline: list[float] = [0.0]
         last_routed_transcript_ts: list[float] = [0.0]
+        last_preempt_transcript_ts: list[float] = [0.0]
         last_assistant_done_ts: list[float] = [0.0]
 
         def finish_gear2_with_summary(summary: str, *, ok: bool = True) -> None:
+            """Speak Gear-2's crisp summary directly via Kokoro (never reading code aloud!) and
+            sync both the tool result and assistant summary into Gear-1's KV cache in zero time."""
             active_g2[0] = None
-            clean_sum = summary.strip() or ("Done." if ok else "The tool failed.")
+            clean_sum = _clean_spoken_summary(summary) or ("Done." if ok else "The tool failed.")
             rt.inject_tool_event("result done" if ok else "result failed", clean_sum)
-            ev0 = rt.open_assistant_reply()
-            if ev0.turn_finished:
-                if tts and text_buf:
-                    speak_chunk("".join(text_buf), is_turn_audio=True)
-                    text_buf.clear()
-                if turn_started[0]:
-                    turn_started[0] = False
-                    full = "".join(turn_full_text)
-                    turn_full_text.clear()
-                    if full.strip():
-                        with latest_transcript_lock:
-                            dialogue_log.append(("assistant", full.strip(), time.monotonic()))
-                            if len(dialogue_log) > 24:
-                                del dialogue_log[:-24]
-                    emit({"type": "assistant_done", "text": full})
+            rt.inject_zero_time_message("assistant", f"<think></think>{clean_sum}")
+            now_t = time.monotonic()
+            with latest_transcript_lock:
+                dialogue_log.append(("assistant", clean_sum, now_t))
+                if len(dialogue_log) > 24:
+                    del dialogue_log[:-24]
+            last_assistant_open_ts[0] = now_t
+            last_assistant_done_ts[0] = now_t
+            emit({"type": "assistant_start"})
+            emit({"type": "assistant_delta", "delta": clean_sum})
+            emit({"type": "assistant_done", "text": clean_sum})
+            if tts:
+                speak_chunk(clean_sum, is_turn_audio=True)
 
         audio_q: queue.Queue[np.ndarray] = queue.Queue()
 
@@ -909,7 +942,95 @@ def main() -> int:
             if not running:
                 break
 
-            # Model-driven Qwen4 DONE/TOOL/THINK router: wait until closing <|im_end|> frame is committed (`not rt.state.is_open`)
+            # 1. Pre-emptive Gear-Shift: the instant Whisper emits a fresh user transcript, check
+            #    whether it needs DFlash2 Gear-2 (`TOOL` / `THINK`) WITHOUT waiting for 12.5 tok/s Gear-1
+            #    to babble! If so, cut Gear-1 immediately, speak a brief parallel ack, and run at 262+ tok/s.
+            if active_g2[0] is None:
+                now_m = time.monotonic()
+                with latest_transcript_lock:
+                    lt_text, lt_ts = str(latest_transcript[0]), float(latest_transcript[1])
+                gear1_finished_this_utt = (
+                    utt_speech_start_ts[0] > 0.0
+                    and last_assistant_done_ts[0] >= utt_speech_start_ts[0]
+                    and not rt.state.is_open
+                    and not rt.state.is_speaking
+                )
+                if (
+                    lt_text.strip()
+                    and lt_ts > last_preempt_transcript_ts[0]
+                    and lt_ts > last_routed_transcript_ts[0]
+                    and (now_m - lt_ts) <= 12.0
+                    and not gear1_finished_this_utt
+                ):
+                    last_preempt_transcript_ts[0] = lt_ts
+                    with latest_transcript_lock:
+                        pre_pairs = [(r, t) for r, t, _ in dialogue_log[-6:]]
+                    # Ensure pre-emptive check evaluates the user's request directly (before any partial Gear-1 reply)
+                    while pre_pairs and pre_pairs[-1][0] != "user":
+                        pre_pairs.pop()
+                    if not pre_pairs:
+                        pre_pairs = [("user", lt_text)]
+                    try:
+                        pre_dec, pre_ms = classify_turn_with_qwen4(tok, bridge, pre_pairs)
+                        _drain_stale_audio_after_gear2()
+                        print(f"[gear-shift] pre={pre_dec} in {pre_ms:.0f}ms | user={lt_text[:100]!r}", file=sys.stderr, flush=True)
+                    except Exception as e:
+                        print(f"[gear-shift err] {e}", file=sys.stderr, flush=True)
+                        pre_dec = "CHAT"
+
+                    if pre_dec in ("TOOL", "THINK"):
+                        pending_route_deadline[0] = 0.0
+                        user_has_spoken[0] = False
+                        quiet_after_speech[0] = 0
+                        # Stop any in-progress 12.5 tok/s Gear-1 babble cleanly
+                        already_acked = turn_started[0] and len("".join(turn_full_text).split()) >= 2
+                        if rt.state.is_open or rt.state.is_speaking or turn_started[0]:
+                            flush_audio(notify_barge_in=False)
+                            rt.abort_open_turn()
+                        if tts and not already_acked:
+                            ack = "On it — building that now." if pre_dec == "THINK" else "Let me check that."
+                            emit({"type": "assistant_start"})
+                            emit({"type": "assistant_delta", "delta": ack})
+                            emit({"type": "assistant_done", "text": ack})
+                            speak_chunk(ack, is_turn_audio=False)
+                        start_gear2_delegation(
+                            lt_text,
+                            inject_delegate_call=True,
+                            use_thinking=(pre_dec == "THINK"),
+                            include_tools=True,
+                        )
+                    elif pre_dec == "CHAT":
+                        # Pure conversation/QA: if Gear-1 is already speaking at 80 ms, let it finish naturally
+                        # (post-turn router will still check CORRECT for mishears!). If Gear-1 hesitated (silent), wake it!
+                        gear1_opened = (
+                            (utt_speech_start_ts[0] > 0.0 and last_assistant_open_ts[0] >= utt_speech_start_ts[0] - 0.15)
+                            or rt.state.is_open
+                            or rt.state.is_speaking
+                        )
+                        if not gear1_opened:
+                            last_unanswered_wake_ts[0] = lt_ts
+                            user_has_spoken[0] = False
+                            quiet_after_speech[0] = 0
+                            user_text_counter[0] += 1
+                            print(f"[duplex] CHAT wakeup -> inject_user_text #{user_text_counter[0]}: {lt_text!r}", file=sys.stderr, flush=True)
+                            rt.inject_user_text(user_text_counter[0], lt_text)
+                            ev0 = rt.open_assistant_reply()
+                            if ev0.turn_finished or not rt.state.is_speaking:
+                                if tts and text_buf:
+                                    speak_chunk("".join(text_buf), is_turn_audio=True)
+                                    text_buf.clear()
+                                if turn_started[0]:
+                                    turn_started[0] = False
+                                    full = "".join(turn_full_text)
+                                    turn_full_text.clear()
+                                    if full.strip():
+                                        with latest_transcript_lock:
+                                            dialogue_log.append(("assistant", full.strip(), time.monotonic()))
+                                    emit({"type": "assistant_done", "text": full})
+                                    last_assistant_done_ts[0] = time.monotonic()
+                                    pending_route_deadline[0] = time.monotonic() + 0.05
+
+            # 2. Post-turn accuracy check (`DONE` vs `CORRECT` vs missed `TOOL`/`THINK`) after Gear-1 finishes a spoken reply
             if pending_route_deadline[0] > 0.0 and active_g2[0] is None and not rt.state.is_open and not rt.state.is_speaking:
                 now_m = time.monotonic()
                 with latest_transcript_lock:
@@ -926,56 +1047,6 @@ def main() -> int:
                         lt_text, lt_ts = str(latest_transcript[0]), float(latest_transcript[1])
                     if lt_text and lt_ts > last_routed_transcript_ts[0] and (now_m - lt_ts) <= 15.0:
                         route_completed_turn(lt_text, lt_ts)
-
-            # Silent-turn wakeup: after ~180+ open-mic frames, Plato-v3-Duplex's PAD bias can
-            # occasionally hesitate to emit <|im_start|> on its own even though Whisper heard the
-            # user clearly. If the user finished speaking, Whisper emitted a fresh transcript, and
-            # Gear-1 still hasn't opened a reply, inject `[USER TEXT]` and open the reply immediately!
-            if (
-                active_g2[0] is None
-                and not rt.state.is_open
-                and not rt.state.is_speaking
-                and pending_route_deadline[0] == 0.0
-                and quiet_after_speech[0] >= 7
-            ):
-                now_m = time.monotonic()
-                with latest_transcript_lock:
-                    lt_text, lt_ts = str(latest_transcript[0]), float(latest_transcript[1])
-                gear1_replied = (
-                    utt_speech_start_ts[0] > 0.0
-                    and last_assistant_open_ts[0] >= (utt_speech_start_ts[0] - 0.15)
-                )
-                if (
-                    not gear1_replied
-                    and lt_text.strip()
-                    and lt_ts > last_unanswered_wake_ts[0]
-                    and lt_ts > last_routed_transcript_ts[0]
-                    and (now_m - lt_ts) <= 12.0
-                ):
-                    last_unanswered_wake_ts[0] = lt_ts
-                    user_has_spoken[0] = False
-                    quiet_after_speech[0] = 0
-                    user_text_counter[0] += 1
-                    print(f"[duplex] Silent-turn wakeup -> inject_user_text #{user_text_counter[0]}: {lt_text!r}", file=sys.stderr, flush=True)
-                    rt.inject_user_text(user_text_counter[0], lt_text)
-                    ev0 = rt.open_assistant_reply()
-                    if ev0.turn_finished or not rt.state.is_speaking:
-                        if tts and text_buf:
-                            speak_chunk("".join(text_buf), is_turn_audio=True)
-                            text_buf.clear()
-                        if turn_started[0]:
-                            turn_started[0] = False
-                            full = "".join(turn_full_text)
-                            turn_full_text.clear()
-                            if full.strip():
-                                with latest_transcript_lock:
-                                    dialogue_log.append(("assistant", full.strip(), time.monotonic()))
-                            emit({"type": "assistant_done", "text": full})
-                            last_assistant_done_ts[0] = time.monotonic()
-                            pending_route_deadline[0] = time.monotonic() + 0.05
-                        else:
-                            # Gear-1 still emitted 0 tokens -> hand directly to Qwen4 router / Gear-2!
-                            route_completed_turn(lt_text, lt_ts)
 
             try:
                 chunk = audio_q.get(timeout=0.15)
@@ -1018,7 +1089,7 @@ def main() -> int:
                     quiet_after_speech[0] += 1
                 speech_chunks.append(scaled)
                 silence_run += 1
-                if silence_run >= 6 or len(speech_chunks) >= 120:
+                if silence_run >= 9 or len(speech_chunks) >= 150:
                     if has_user_asr and active_voice_frames >= 5 and len(speech_chunks) >= 8:
                         user_asr_q.put(np.concatenate(speech_chunks))
                     speech_chunks.clear()
@@ -1092,9 +1163,10 @@ def main() -> int:
                     last_assistant_done_ts[0] = time.monotonic()
                     # Arm model-driven Qwen4 DONE/TOOL/THINK router once Gear-1 finishes replying
                     if active_g2[0] is None:
-                        if has_user_asr and len(speech_chunks) >= 4:
+                        if has_user_asr and active_voice_frames >= 5 and len(speech_chunks) >= 8:
                             user_asr_q.put(np.concatenate(speech_chunks))
                             speech_chunks.clear()
+                            active_voice_frames = 0
                             silence_run = 0
                         pending_route_deadline[0] = time.monotonic() + 0.55
 
