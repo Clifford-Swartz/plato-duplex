@@ -192,7 +192,7 @@ class Gear2Task:
     waiting_call_id: str | None = None
     waiting_call_name: str | None = None
     steps: int = 0
-    max_steps: int = 4
+    max_steps: int = 6
 
 
 def main() -> int:
@@ -238,15 +238,18 @@ def main() -> int:
     def build_gear2_system_prompt() -> str:
         panels_s = ", ".join(str(p) for p in open_panels) if open_panels else "Chat"
         return (
-            f"You are Plato's local Gear-2 tool agent running on Cliff's Pop!_OS Linux desktop (Black Mamba).\n"
+            f"You are Plato's local Gear-2 coding & tool agent running on Cliff's Pop!_OS Linux desktop (Black Mamba).\n"
             f"Active workspace directory: {cwd}\n"
             f"Open JAC panels: {panels_s}\n"
             f"Rules:\n"
             f"1. Execute the user's request immediately using the available tools — never ask permission.\n"
             f"2. For live weather, news, stock prices, or quick web facts, call `jac__run_shell` using `curl` "
             f"(for weather use `curl -s --max-time 6 'https://wttr.in/<City>?format=3'`).\n"
-            f"3. For files/folders use `jac__list_dir` or `jac__read_file`. For JAC tabs use `jac__ui_open_panel`.\n"
-            f"4. Once you have the real tool result, reply with a crisp, factual 1-2 sentence summary (no markdown) "
+            f"3. For files/folders use `jac__list_dir`, `jac__read_file`, or `jac__write_file`. For JAC tabs use `jac__ui_open_panel`.\n"
+            f"4. When writing and running a visual GUI program (e.g. Python tkinter or pygame simulation) so Cliff can see it live, "
+            f"write a clean self-contained script (prefer standard-library `tkinter` or verify `pygame` is installed) and launch it "
+            f"detached in the background (`nohup python3 /path/to/script.py >/tmp/jac_gui.log 2>&1 & sleep 0.5`) so the shell tool returns immediately.\n"
+            f"5. Once you have the real tool result, reply with a crisp, factual 1-2 sentence summary (no markdown) "
             f"so the voice frontend can speak it naturally."
         )
 
@@ -389,10 +392,18 @@ def main() -> int:
             threading.Thread(target=playback_worker, daemon=True).start()
 
         # Background CPU Whisper tiny.en transcriber -> emits `user_transcript` bubbles AND
-        # captures the user's exact utterance for Gear-2 delegation fallback when Plato acks!
+        # appends to a rolling voice dialogue history so Gear-2 ALWAYS sees multi-sentence
+        # requests (even when the user pauses mid-request!) and prior turns!
         user_asr_q: queue.Queue[np.ndarray | None] = queue.Queue()
         latest_transcript_lock = threading.Lock()
         latest_transcript: list[Any] = ["", 0.0]  # [text, monotonic_ts]
+        # Rolling dialogue log: list of (role, text, monotonic_ts)
+        dialogue_log: list[tuple[str, str, float]] = []
+        for m in recent_history[-6:]:
+            r = m.get("role", "")
+            c = m.get("content", "")
+            if r in ("user", "assistant") and isinstance(c, str) and c.strip():
+                dialogue_log.append((r, c.strip(), 0.0))
         transcript_event = threading.Event()
         has_user_asr = False
         try:
@@ -408,9 +419,13 @@ def main() -> int:
                         segs, _ = _wmodel.transcribe(wav, language="en", beam_size=1, vad_filter=False)
                         txt = " ".join(s.text.strip() for s in segs).strip()
                         if txt:
+                            now_t = time.monotonic()
                             with latest_transcript_lock:
                                 latest_transcript[0] = txt
-                                latest_transcript[1] = time.monotonic()
+                                latest_transcript[1] = now_t
+                                dialogue_log.append(("user", txt, now_t))
+                                if len(dialogue_log) > 24:
+                                    del dialogue_log[:-24]
                             transcript_event.set()
                             emit({"type": "user_transcript", "text": txt})
                     except Exception:
@@ -469,6 +484,11 @@ def main() -> int:
                     turn_started[0] = False
                     full = "".join(turn_full_text)
                     turn_full_text.clear()
+                    if full.strip():
+                        with latest_transcript_lock:
+                            dialogue_log.append(("assistant", full.strip(), time.monotonic()))
+                            if len(dialogue_log) > 24:
+                                del dialogue_log[:-24]
                     emit({"type": "assistant_done", "text": full})
 
         def step_gear2() -> None:
@@ -491,7 +511,7 @@ def main() -> int:
                 if not isinstance(p_ids, list):
                     p_ids = list(p_ids["input_ids"])
                 t0 = time.perf_counter()
-                out_ids = bridge.gear2_generate(p_ids, max_new=384, stop_ids=[IM_END_ID])
+                out_ids = bridge.gear2_generate(p_ids, max_new=2048, stop_ids=[IM_END_ID])
                 dt_ms = (time.perf_counter() - t0) * 1000.0
                 g2_raw = tok.decode(out_ids, skip_special_tokens=False)
                 print(f"[gear2] step={task.steps} {len(out_ids)} toks in {dt_ms:.0f}ms: {g2_raw[:220]!r}", file=sys.stderr, flush=True)
@@ -528,22 +548,46 @@ def main() -> int:
             summary = _strip_special_and_think(g2_raw)
             finish_gear2_with_summary(summary, ok=True)
 
+        def _build_gear2_messages(extra_req: str) -> tuple[str, list[dict[str, Any]]]:
+            """Build Gear-2 conversation history by merging consecutive user chunks from the
+            rolling dialogue log so multi-sentence spoken requests and follow-up corrections
+            always preserve 100% of the context!"""
+            with latest_transcript_lock:
+                snap = list(dialogue_log[-14:])
+            merged: list[dict[str, Any]] = []
+            for role, txt, _ts in snap:
+                if merged and merged[-1]["role"] == role:
+                    merged[-1]["content"] += " " + txt
+                else:
+                    merged.append({"role": role, "content": txt})
+            clean_extra = extra_req.strip()
+            if clean_extra:
+                if merged and merged[-1]["role"] == "user":
+                    if clean_extra not in merged[-1]["content"]:
+                        merged[-1]["content"] += " " + clean_extra
+                else:
+                    merged.append({"role": "user", "content": clean_extra})
+            # Ensure last message is user
+            while merged and merged[-1]["role"] != "user":
+                merged.pop()
+            if not merged:
+                merged = [{"role": "user", "content": clean_extra or "Help with the user's last request."}]
+            full_user_req = merged[-1]["content"]
+            return full_user_req, [{"role": "system", "content": build_gear2_system_prompt()}] + merged
+
         def start_gear2_delegation(task_text: str, *, inject_delegate_call: bool) -> None:
-            clean_req = task_text.strip()
-            if not clean_req:
+            full_req, msgs = _build_gear2_messages(task_text)
+            if not full_req.strip():
                 return
             if inject_delegate_call:
-                safe_req = clean_req.replace("</parameter>", "")
+                safe_req = full_req.replace("</parameter>", "")
                 rt.inject_zero_time_message(
                     "assistant",
                     f"<think></think><tool_call><function=delegate><parameter=text>{safe_req}</parameter><parameter=kind>task</parameter></function></tool_call>",
                 )
             active_g2[0] = Gear2Task(
-                task_text=clean_req,
-                messages=[
-                    {"role": "system", "content": build_gear2_system_prompt()},
-                    {"role": "user", "content": clean_req},
-                ],
+                task_text=full_req,
+                messages=msgs,
             )
             step_gear2()
 
@@ -613,6 +657,8 @@ def main() -> int:
                     active_g2[0] = None
                     pending_ack_deadline[0] = 0.0
                     recent_history = []
+                    with latest_transcript_lock:
+                        dialogue_log.clear()
                     user_text_counter[0] = 0
                     rt.prefill_system_prompt(build_voice_system_blocks([]))
                     streamer = NemotronLiveStreamer(encoder, device)
@@ -625,8 +671,10 @@ def main() -> int:
                         flush_audio(notify_barge_in=False)
                         user_text_counter[0] += 1
                         with latest_transcript_lock:
+                            now_t = time.monotonic()
                             latest_transcript[0] = utext
-                            latest_transcript[1] = time.monotonic()
+                            latest_transcript[1] = now_t
+                            dialogue_log.append(("user", utext, now_t))
                         rt.inject_user_text(user_text_counter[0], utext)
                         ev0 = rt.open_assistant_reply()
                         if ev0.turn_finished:
@@ -759,6 +807,11 @@ def main() -> int:
                     turn_started[0] = False
                     full = "".join(turn_full_text)
                     turn_full_text.clear()
+                    if full.strip():
+                        with latest_transcript_lock:
+                            dialogue_log.append(("assistant", full.strip(), time.monotonic()))
+                            if len(dialogue_log) > 24:
+                                del dialogue_log[:-24]
                     emit({"type": "assistant_done", "text": full})
                     # If Plato spoke a delegation ack (e.g. "Sure, let me look that up.") and no
                     # Gear-2 task is active yet, arm a 400ms handoff to our local op=3 Gear-2 planner!
