@@ -78,27 +78,24 @@ from scripts.run_hip_duplex import (
 DEFAULT_KOKORO_MODEL = Path("/mnt/e/models/plato-duplex/kokoro/kokoro-v1.0.onnx")
 DEFAULT_KOKORO_VOICES = Path("/mnt/e/models/plato-duplex/kokoro/voices-v1.0.bin")
 
-# Exact 2-block EmiliaDuplex validation/delegation prompt (100.00% 36/36 trained format!)
-EMILIA_DELEGATE_TOOLS_BLOCK = (
-    'You are provided with the following tools:\n\n<tools>\n'
-    '{"type": "function", "function": {"name": "delegate", "description": "Hand the user\'s request to the background coding agent, which works in the user\'s workspace and can search the web. kind is task for a request or a follow-up, interrupt to correct or replace the goal, cancel to stop the running task. text is the user\'s own words; typed, pasted and image input appear as [paste #n] and [image #n]. A tool call does not require a spoken acknowledgement; stay silent unless a reply is useful.", "parameters": {"type": "object", "additionalProperties": false, "required": ["text", "kind"], "properties": {"text": {"type": "string", "minLength": 1}, "kind": {"type": "string", "enum": ["task", "interrupt", "cancel"]}}}}}\n'
-    '</tools>'
+# Clean QA system prompt (empirically verified: keeps full Qwen4-35B-A3B-Plato intelligence
+# without EmiliaDuplex delegation's 1-word guess bias, while handing live/local requests to Gear-2!)
+QA_VOICE_SYSTEM_PROMPT = (
+    "You are a helpful voice assistant. You talk with the user by voice and answer their questions directly. "
+    "If the user asks for live information (like weather or web search) or local computer actions "
+    "(files, folders, shell, opening panels, hardware, PCBs), say 'Let me check that.' so your local tool runner can fetch it."
 )
 
-EMILIA_DELEGATE_ROLE_BLOCK = (
-    "You are the voice of a coding assistant. You talk with the user; a background coding agent does the work in their workspace.\n"
-    "Inputs: the user's voice; [USER TEXT #n] for typed or pasted text and [USER TEXT #n SUMMARY] for a long paste; [USER IMAGE #n] for images; [USER TYPING]; and <tool_response> events from the agent: progress, or result with done, failed or stopped.\n"
-    "Use an available frontend tool when it directly and fully satisfies the user's request. Use delegate for workspace tasks, and for looking things up (the web, live or recent information, specific facts, or anything the user asks to search), when the available frontend tools cannot fully handle them. Follow each tool's description and input schema."
-)
-
-# Phrases Plato naturally speaks when handing a live/local task off to the background agent
+# Phrases Plato naturally speaks when handing a live/local task off to our local op=3 Gear-2 tool agent
 _DELEGATE_ACK_RE = re.compile(
     r"\b("
     r"let me (look|check|pull|open|run|find|see|grab|get|fetch|search|inspect|list)|"
     r"i'?ll (look|check|pull|open|run|find|get|fetch|search|grab|handle|take a look)|"
     r"looking that up|checking that|checking now|pulling that up|on it|"
     r"one (moment|second|sec)|hold on|hang on|give me a (second|sec|moment)|"
-    r"i'?m (checking|looking|opening|running|fetching)"
+    r"i'?m (checking|looking|opening|running|fetching)|"
+    r"(don'?t|do not) have (live |internet |real[- ]?time )?access|"
+    r"can'?t (check|access|see|open|browse) (live|real[- ]?time|your|local|the current|files|folders)"
     r")\b",
     re.IGNORECASE,
 )
@@ -233,19 +230,10 @@ def main() -> int:
     greet = bool(start_cmd.get("greet", True))
     recent_history: list[dict[str, Any]] = list(start_cmd.get("history") or [])
 
-    def build_voice_system_blocks(hist: list[dict[str, Any]]) -> list[str]:
-        role = EMILIA_DELEGATE_ROLE_BLOCK
-        # Keep recent context super compact so we stay well inside Stage-3's 2048-slot window
-        ctx_lines: list[str] = []
-        for m in hist[-4:]:
-            r = m.get("role", "")
-            c = m.get("content", "")
-            if r in ("user", "assistant") and isinstance(c, str) and c.strip():
-                who = "User" if r == "user" else "Assistant"
-                ctx_lines.append(f"{who}: {c.strip()[:120]}")
-        if ctx_lines:
-            role = role + "\nRecent context:\n" + "\n".join(ctx_lines)
-        return [EMILIA_DELEGATE_TOOLS_BLOCK, role]
+    def build_voice_system_blocks(_hist: list[dict[str, Any]]) -> str:
+        # Keep the Gear-1 QA prompt pure (~50 tok) so Plato-v3-Duplex stays 100% inside its
+        # Stage-3 QA distribution with zero 1-word guessing or stale-turn contamination.
+        return QA_VOICE_SYSTEM_PROMPT
 
     def build_gear2_system_prompt() -> str:
         panels_s = ", ".join(str(p) for p in open_panels) if open_panels else "Chat"
