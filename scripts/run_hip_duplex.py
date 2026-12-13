@@ -1,0 +1,365 @@
+#!/usr/bin/env python3
+"""Live & Offline 80 ms Full-Duplex Voice Runner on AMD RX 7900 XTX (qwen4_fast_hip + ROCm PyTorch).
+
+Uses:
+  - Frozen Nemotron 3.5 ASR Streaming 0.6B (`nemotron-3.5-asr-streaming-0.6b.nemo`) on ROCm GPU
+  - Trained `audio_proj.pt` + `heads.pt` (UserChannelFusion + CausalAudioYieldHead) on ROCm GPU
+  - `qwen4_fast_iq_hip_714 --duplex-bridge` running `plato_v3_duplex_iq3xxs.q4iq` (14.19 GiB VRAM)
+    with 20B PLE active in host RAM (~8-10 ms/frame inside an 80 ms real-time budget!)
+  - Optional Kokoro ONNX streaming TTS mouth for live `--mic` PipeWire conversation with instant barge-in!
+"""
+from __future__ import annotations
+
+import argparse
+import queue
+import struct
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import numpy as np
+import soundfile as sf
+import torch
+from scipy.signal import resample_poly
+from transformers import AutoTokenizer
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from plato_duplex.encoder import FRAME_SAMPLES, SAMPLE_RATE, NemotronStreamingEncoder
+from plato_duplex.live_runtime import DesktopDuplexRuntime, LlamaBridgeClient
+from plato_duplex.modules import IM_END_ID, IM_START_ID, PAD_TOKEN_ID
+
+DEFAULT_HIP_EXE = Path("/home/blackmamba/qwen4_fast_hip/qwen4_fast_iq_hip_714")
+DEFAULT_Q4IQ = Path("/mnt/e/models/qwen4-35b-a3b/qwen4_fast/plato_v3_duplex_iq3xxs.q4iq")
+DEFAULT_PLE = Path("/home/blackmamba/models/ple_iq4_nl.gguf")
+DEFAULT_CKPT = Path("/home/blackmamba/models/plato-v3-duplex")
+DEFAULT_TOK = Path("/home/blackmamba/models/tokenizer-compat")
+DEFAULT_NEMO = Path("/mnt/e/models/plato-duplex/nemotron_extracted")
+
+DEFAULT_SYSTEM_PROMPT = (
+    "You are a helpful voice assistant. You talk with the user by voice and answer their questions directly."
+)
+
+
+def load_embed_from_q4iq(q4iq_path: Path) -> torch.Tensor:
+    """Fast 0.2s load of BF16 `embed_tokens` [248320, 2048] directly from `.q4iq`."""
+    t0 = time.perf_counter()
+    with open(q4iq_path, "rb") as f:
+        magic, ver, nt, _, _ = struct.unpack("<QIIQQ", f.read(32))
+        assert magic == 0x31514934514E434E and ver == 1, f"Bad q4iq: {q4iq_path}"
+        for _ in range(nt):
+            raw = f.read(184)
+            name = raw[:128].split(b"\x00", 1)[0].decode("ascii")
+            off, nbytes, gtype, ndim, s0, s1, s2, s3 = struct.unpack("<QQII4q", raw[128:])
+            if name == "embed_tokens":
+                f.seek(off)
+                buf = bytearray(f.read(nbytes))
+                # gtype 30 = BF16
+                t = torch.frombuffer(buf, dtype=torch.bfloat16).reshape(s0, s1)
+                print(
+                    f"[duplex] Loaded embed_tokens {tuple(t.shape)} BF16 from {q4iq_path.name} "
+                    f"in {time.perf_counter() - t0:.2f}s",
+                    flush=True,
+                )
+                return t
+    raise RuntimeError(f"embed_tokens not found in {q4iq_path}")
+
+
+class HipDuplexBridgeClient(LlamaBridgeClient):
+    """Drop-in `LlamaBridgeClient` backed by `qwen4_fast_iq_hip_714 --duplex-bridge`."""
+
+    def __init__(
+        self,
+        hip_exe: Path,
+        q4iq_path: Path,
+        ple_path: Path,
+        *,
+        ctx_size: int = 8192,
+        vram_reserve_mb: int = 4096,
+    ):
+        cmd = [
+            str(hip_exe),
+            "--duplex-bridge",
+            "--model", str(q4iq_path),
+            "--ple-gguf", str(ple_path),
+            "--ctx", str(ctx_size),
+            "--vram-reserve-mb", str(vram_reserve_mb),
+            "--pad-id", str(PAD_TOKEN_ID),
+        ]
+        t0 = time.perf_counter()
+        sp = Path.home() / "venvs/rocm714/lib/python3.14/site-packages"
+        rocm_ld = ":".join([
+            str(sp / "_rocm_sdk_libraries_gfx110X_all/lib"),
+            str(sp / "_rocm_sdk_core/lib"),
+            str(sp / "_rocm_sdk_devel/lib"),
+        ])
+        import os
+        bridge_env = os.environ.copy()
+        bridge_env["LD_LIBRARY_PATH"] = f"{rocm_ld}:{bridge_env.get('LD_LIBRARY_PATH', '')}".rstrip(":")
+        bridge_env["ROCR_VISIBLE_DEVICES"] = "0"
+        self.proc = subprocess.Popen(
+            cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=bridge_env
+        )
+        assert self.proc.stderr is not None
+        ready = self.proc.stderr.readline().decode("utf-8", errors="replace").strip()
+        if not ready.startswith("READY "):
+            err = self.proc.stderr.read().decode("utf-8", errors="replace")
+            raise RuntimeError(f"qwen4_fast_iq_hip_714 --duplex-bridge failed: {ready!r}\n{err}")
+        parts = ready.split()
+        self.hidden_size = int(parts[1])
+        self.vocab_size = int(parts[2])
+        print(
+            f"[duplex] HIP bridge READY (H={self.hidden_size}, V={self.vocab_size}) "
+            f"in {time.perf_counter() - t0:.2f}s",
+            flush=True,
+        )
+
+
+def run_wav_benchmark(
+    wav_path: Path,
+    rt: DesktopDuplexRuntime,
+    encoder: NemotronStreamingEncoder,
+    device: torch.device,
+    *,
+    system_prompt: str,
+    max_frames: int = 350,
+    channel: int = 0,
+) -> None:
+    samples, sr = sf.read(str(wav_path), dtype="float32")
+    if samples.ndim > 1:
+        samples = samples[:, channel]
+    if sr != SAMPLE_RATE:
+        g = int(np.gcd(sr, SAMPLE_RATE))
+        samples = resample_poly(samples, SAMPLE_RATE // g, sr // g).astype(np.float32)
+
+    # Apply USER_FRAME_LAG = 1 frame (80 ms = 1280 samples) matching training & demos
+    lag_wav = np.concatenate([np.zeros(FRAME_SAMPLES, dtype=np.float32), samples])
+    wav_t = torch.from_numpy(lag_wav)[None].to(device)
+    wlen = torch.tensor([wav_t.shape[1]], dtype=torch.long, device=device)
+
+    t_enc = time.perf_counter()
+    with torch.no_grad():
+        enc_all, _ = encoder.encode_batch(wav_t, wlen)
+    enc_ms = (time.perf_counter() - t_enc) * 1000.0
+    nf = min(enc_all.shape[1], max_frames)
+    print(
+        f"[duplex] Encoded {len(samples)/SAMPLE_RATE:.2f}s audio -> {enc_all.shape[1]} frames "
+        f"in {enc_ms:.1f} ms ({enc_ms/max(1, enc_all.shape[1]):.2f} ms/frame on {device})",
+        flush=True,
+    )
+
+    t_pf = time.perf_counter()
+    rt.prefill_system_prompt(system_prompt)
+    print(f"[duplex] Prefilled system prompt in {(time.perf_counter()-t_pf)*1000:.1f} ms", flush=True)
+
+    step_times: list[float] = []
+    cur_text: list[str] = []
+    turns = 0
+    yields = 0
+    for f in range(nf):
+        ts = time.perf_counter()
+        ev = rt.step_audio_frame(enc_all[0, f])
+        step_times.append((time.perf_counter() - ts) * 1000.0)
+        if ev.token_id == IM_START_ID:
+            turns += 1
+            cur_text.clear()
+            print(f"\n[frame {f:03d} | {f*0.08:5.2f}s] >>> PLATO SPEAKING:", end=" ", flush=True)
+        if ev.text_piece:
+            cur_text.append(ev.text_piece)
+            print(ev.text_piece, end="", flush=True)
+        if ev.gear2_tool_call:
+            print(f"\n[frame {f:03d} | {f*0.08:5.2f}s] [GEAR-2 TOOL] {ev.gear2_tool_call}", flush=True)
+        if ev.yield_fired:
+            yields += 1
+            print(f"\n[frame {f:03d} | {f*0.08:5.2f}s] <<< BARGE-IN YIELD (p={ev.yield_prob:.3f}) — CUT OFF!", flush=True)
+        if ev.turn_finished:
+            print(f"\n[frame {f:03d} | {f*0.08:5.2f}s] <<< TURN END", flush=True)
+
+    arr = np.array(step_times)
+    print("\n" + "=" * 64)
+    print(
+        f"BENCHMARK COMPLETE: {nf} frames ({nf*0.08:.2f}s audio) | turns={turns} | yields={yields}\n"
+        f"  HIP+Duplex step latency: median={np.median(arr):.2f} ms | "
+        f"mean={np.mean(arr):.2f} ms | p95={np.percentile(arr, 95):.2f} ms "
+        f"(budget = 80.00 ms -> {80.0/np.median(arr):.1f}x realtime headroom!)"
+    )
+    print("=" * 64, flush=True)
+
+
+def run_live_mic(
+    rt: DesktopDuplexRuntime,
+    encoder: NemotronStreamingEncoder,
+    device: torch.device,
+    *,
+    system_prompt: str,
+    kokoro_model: Path | None = None,
+    kokoro_voices: Path | None = None,
+) -> None:
+    import sounddevice as sd
+
+    # Optional Kokoro ONNX streaming TTS playback with instant barge-in flush
+    tts = None
+    play_q: queue.Queue[np.ndarray | None] = queue.Queue()
+    stop_play = threading.Event()
+    text_buf: list[str] = []
+
+    if kokoro_model and kokoro_voices and kokoro_model.exists() and kokoro_voices.exists():
+        from kokoro_onnx import Kokoro
+        tts = Kokoro(str(kokoro_model), str(kokoro_voices))
+        print("[duplex] Kokoro ONNX streaming TTS enabled (voice=af_heart)", flush=True)
+
+    def flush_audio():
+        stop_play.set()
+        text_buf.clear()
+        while not play_q.empty():
+            try:
+                play_q.get_nowait()
+            except queue.Empty:
+                break
+        try:
+            sd.stop()
+        except Exception:
+            pass
+        print("\n[BARGE-IN] Stopped speaking — listening!", flush=True)
+
+    def speak_chunk(text: str):
+        if not tts or not text.strip():
+            return
+        try:
+            stop_play.clear()
+            samples, sr = tts.create(text.strip(), voice="af_heart", speed=1.05, lang="en-us")
+            if not stop_play.is_set():
+                play_q.put((samples.astype(np.float32), sr))
+        except Exception as e:
+            print(f"[tts err] {e}", file=sys.stderr)
+
+    def playback_worker():
+        while True:
+            item = play_q.get()
+            if item is None:
+                break
+            samples, sr = item
+            if stop_play.is_set():
+                continue
+            sd.play(samples, sr, blocking=False)
+            dur = len(samples) / float(sr)
+            t0 = time.perf_counter()
+            while time.perf_counter() - t0 < dur:
+                if stop_play.is_set():
+                    sd.stop()
+                    break
+                time.sleep(0.015)
+
+    if tts:
+        threading.Thread(target=playback_worker, daemon=True).start()
+
+    def on_token(piece: str):
+        print(piece, end="", flush=True)
+        if tts:
+            text_buf.append(piece)
+            joined = "".join(text_buf)
+            if any(joined.endswith(p) for p in (".", "!", "?", ",", ";", "\n")) and len(joined.strip()) >= 12:
+                speak_chunk(joined)
+                text_buf.clear()
+
+    rt.on_talker_token = on_token
+    rt.on_talker_flush = flush_audio
+    rt.prefill_system_prompt(system_prompt)
+
+    # Ring buffer of recent 4.8 s (60 frames) of 16 kHz mic audio for causal sliding Nemotron encoding
+    audio_q: queue.Queue[np.ndarray] = queue.Queue()
+    hist = np.zeros(FRAME_SAMPLES * 60, dtype=np.float32)
+
+    def mic_cb(indata, frames, time_info, status):
+        audio_q.put(indata[:, 0].copy())
+
+    print("\n[LIVE FULL-DUPLEX READY] Talk into your mic (Ctrl+C to quit)...", flush=True)
+    with sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="float32", blocksize=FRAME_SAMPLES, callback=mic_cb):
+        try:
+            while True:
+                chunk = audio_q.get()
+                hist = np.roll(hist, -len(chunk))
+                hist[-len(chunk):] = chunk
+                wav_t = torch.from_numpy(hist)[None].to(device)
+                wlen = torch.tensor([len(hist)], dtype=torch.long, device=device)
+                with torch.no_grad():
+                    enc_all, _ = encoder.encode_batch(wav_t, wlen)
+                ev = rt.step_audio_frame(enc_all[0, -1])
+                if ev.token_id == IM_START_ID:
+                    print("\nPlato: ", end="", flush=True)
+                if ev.turn_finished:
+                    if tts and text_buf:
+                        speak_chunk("".join(text_buf))
+                        text_buf.clear()
+                    print("", flush=True)
+        except KeyboardInterrupt:
+            print("\n[duplex] Shutting down cleanly...", flush=True)
+            if tts:
+                play_q.put(None)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--hip-exe", type=Path, default=DEFAULT_HIP_EXE)
+    ap.add_argument("--q4iq", type=Path, default=DEFAULT_Q4IQ)
+    ap.add_argument("--ple", type=Path, default=DEFAULT_PLE)
+    ap.add_argument("--ckpt", type=Path, default=DEFAULT_CKPT)
+    ap.add_argument("--tokenizer", type=Path, default=DEFAULT_TOK)
+    ap.add_argument("--nemo", type=Path, default=DEFAULT_NEMO)
+    ap.add_argument("--wav", type=Path, default=None, help="Offline replay/benchmark WAV file (uses channel 0)")
+    ap.add_argument("--max-frames", type=int, default=350)
+    ap.add_argument("--yield-threshold", type=float, default=0.15)
+    ap.add_argument("--system", type=str, default=DEFAULT_SYSTEM_PROMPT)
+    ap.add_argument("--kokoro-model", type=Path, default=Path("/mnt/e/models/plato-duplex/kokoro/kokoro-v1.0.onnx"))
+    ap.add_argument("--kokoro-voices", type=Path, default=Path("/mnt/e/models/plato-duplex/kokoro/voices-v1.0.bin"))
+    args = ap.parse_args()
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"[duplex] PyTorch device: {device} ({torch.cuda.get_device_name(0) if device.type == 'cuda' else 'CPU'})", flush=True)
+
+    tok = AutoTokenizer.from_pretrained(str(args.tokenizer), trust_remote_code=True)
+    embed_w = load_embed_from_q4iq(args.q4iq)
+
+    print(f"[duplex] Loading Nemotron 0.6B encoder from {args.nemo.name}...", flush=True)
+    t_n = time.perf_counter()
+    encoder = NemotronStreamingEncoder(str(args.nemo), att_context_size=(56, 0)).to(device)
+    print(f"[duplex] Nemotron encoder ready in {time.perf_counter() - t_n:.2f}s", flush=True)
+
+    bridge = HipDuplexBridgeClient(args.hip_exe, args.q4iq, args.ple)
+    try:
+        # Keep embed_weight on CPU (1 GB BF16, zero VRAM!) while AudioProjector + DuplexHeads run on ROCm GPU
+        rt = DesktopDuplexRuntime(
+            args.ckpt,
+            tok,
+            torch.empty((1, 2048), dtype=torch.float32),
+            bridge,
+            yield_threshold=args.yield_threshold,
+            device=str(device),
+        )
+        rt.embed_weight = embed_w
+        def _fast_cpu_embed(ids: list[int]) -> torch.Tensor:
+            t = torch.tensor(ids, dtype=torch.long)
+            return rt.embed_weight[t].to(device=rt.device, dtype=torch.float32).unsqueeze(0)
+        rt._embed = _fast_cpu_embed  # type: ignore[method-assign]
+
+        if args.wav:
+            run_wav_benchmark(
+                args.wav, rt, encoder, device, system_prompt=args.system, max_frames=args.max_frames
+            )
+        else:
+            run_live_mic(
+                rt, encoder, device,
+                system_prompt=args.system,
+                kokoro_model=args.kokoro_model,
+                kokoro_voices=args.kokoro_voices,
+            )
+    finally:
+        bridge.close()
+
+
+if __name__ == "__main__":
+    main()

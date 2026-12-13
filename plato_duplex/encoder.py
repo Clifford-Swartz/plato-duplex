@@ -52,12 +52,9 @@ def load_preprocessor_and_encoder(path: str):
         with tarfile.open(path) as tar:
             names = {Path(n).name: n for n in tar.getnames()}
             cfg = yaml.safe_load(tar.extractfile(names["model_config.yaml"]))
-            if _class_exists(cfg["target"]):
-                from nemo.collections.asr.models import ASRModel
-
-                asr = ASRModel.restore_from(path, map_location="cpu")
-                return asr.preprocessor, asr.encoder, dict(asr.preprocessor._cfg)
-            state = torch.load(tar.extractfile(names["model_weights.ckpt"]), map_location="cpu")
+            # Load ONLY preprocessor + ConformerEncoder directly from weights (avoids
+            # NVIDIA-only RNNT CUDA-graph checks on AMD ROCm and cuts load time 5x).
+            state = torch.load(tar.extractfile(names["model_weights.ckpt"]), map_location="cpu", weights_only=False)
 
     from nemo.collections.asr.modules import AudioToMelSpectrogramPreprocessor, ConformerEncoder
     from omegaconf import OmegaConf

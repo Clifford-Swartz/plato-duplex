@@ -115,6 +115,7 @@ class DuplexSessionState:
     yield_consumed: bool = False
     fusion_history: Optional[torch.Tensor] = None       # [1, <=37, 1024]
     yield_audio_buf: list[torch.Tensor] = field(default_factory=list)  # last 38 raw 1024-dim frames
+    yield_hidden_buf: list[torch.Tensor] = field(default_factory=list) # last 38 thinker 2048-dim h states
     active_tokens: list[int] = field(default_factory=list)
 
 
@@ -229,14 +230,20 @@ class DesktopDuplexRuntime:
 
         nxt_tok, _, _, last_h_np = self.bridge.step_batch([ple_id], fused[0].cpu().numpy())
 
-        # Yield head readout (uses h_null on active Writing frames, real hidden state on Speaking PAD frames!)
+        # Yield head readout (rolling 38-frame real hidden buffer + h_null on active Writing frames)
         st.yield_audio_buf.append(enc_1.squeeze(0))  # [1, 1024]
-        if len(st.yield_audio_buf) > self.heads.yield_head.window_frames:
+        h_last = torch.from_numpy(last_h_np).to(self.device).view(1, -1)  # [1, 2048]
+        st.yield_hidden_buf.append(h_last)
+        w_max = self.heads.yield_head.window_frames
+        if len(st.yield_audio_buf) > w_max:
             st.yield_audio_buf.pop(0)
-        a_win = torch.cat(st.yield_audio_buf, dim=0).unsqueeze(0)  # [1, W, 1024]
-        h_last = torch.from_numpy(last_h_np).to(self.device).view(1, 1, -1)
-        h_win = h_last.expand(1, a_win.shape[1], -1)
-        drop_mask = torch.full((1, a_win.shape[1]), (not is_closed), dtype=torch.bool, device=self.device)
+        if len(st.yield_hidden_buf) > w_max:
+            st.yield_hidden_buf.pop(0)
+        a_win = torch.cat(st.yield_audio_buf, dim=0).unsqueeze(0)   # [1, W, 1024]
+        h_win = torch.cat(st.yield_hidden_buf, dim=0).unsqueeze(0)  # [1, W, 2048]
+        drop_mask = torch.zeros((1, a_win.shape[1]), dtype=torch.bool, device=self.device)
+        if not is_closed:
+            drop_mask[0, -1] = True
         y_logit = self.heads.yield_logits(h_win, a_win, drop_hidden_mask=drop_mask)[0, -1]
         y_prob = float(torch.sigmoid(y_logit).item())
 
@@ -283,15 +290,62 @@ class DesktopDuplexRuntime:
 
         # Gear-1 spoken token
         if nxt_tok == IM_START_ID:
+            st.is_open = True
             st.is_speaking = True
-            st.active_tokens.clear()
+            st.active_tokens = [nxt_tok]
+            # Zero-time header burst (<|im_start|>assistant\n<think></think><first_word>, closed=False, user=0)
+            burst_pieces: list[str] = []
+            for _ in range(8):
+                t_emb = self._embed([st.prev_token_id])
+                z_u = torch.zeros_like(t_emb)
+                cl0 = torch.zeros((1, 1), dtype=torch.bool, device=self.device)
+                f_b, z_b = self.heads.fusion(t_emb, z_u, cl0, history=st.fusion_history)
+                self._push_fusion_history(z_b)
+                btok, _, _, _ = self.bridge.step_batch([st.prev_token_id], f_b[0].cpu().numpy())
+                st.prev_token_id = btok
+                st.active_tokens.append(btok)
+                if btok == TOOL_CALL_ID:
+                    # Seamlessly hand off to Gear-2 silent <tool_call> burst
+                    tool_toks = [TOOL_CALL_ID]
+                    for _ in range(256):
+                        te = self._embed([st.prev_token_id])
+                        fb2, zb2 = self.heads.fusion(te, torch.zeros_like(te), cl0, history=st.fusion_history)
+                        self._push_fusion_history(zb2)
+                        bt2, _, _, _ = self.bridge.step_batch([st.prev_token_id], fb2[0].cpu().numpy())
+                        st.prev_token_id = bt2
+                        tool_toks.append(bt2)
+                        if bt2 in (self.tool_end_id, IM_END_ID, PAD_TOKEN_ID):
+                            break
+                    ev.gear2_tool_call = self.tokenizer.decode(tool_toks, skip_special_tokens=False)
+                    if st.prev_token_id == IM_END_ID:
+                        st.is_open = False
+                        ev.turn_finished = True
+                    break
+                if btok in (IM_END_ID, PAD_TOKEN_ID):
+                    if btok == IM_END_ID:
+                        st.is_open = False
+                        ev.turn_finished = True
+                    break
+                if len(st.active_tokens) >= 6 and btok not in (248068, 248069, 198):
+                    p = self.tokenizer.decode([btok], skip_special_tokens=True)
+                    if p:
+                        burst_pieces.append(p)
+                    break
+            if burst_pieces:
+                piece = "".join(burst_pieces)
+                ev.text_piece = piece
+                if self.on_talker_token:
+                    self.on_talker_token(piece)
         elif nxt_tok == IM_END_ID:
-            st.is_open = False
-            ev.turn_finished = True
+            if st.is_open:
+                st.is_open = False
+                ev.turn_finished = True
+            st.prev_token_id = PAD_TOKEN_ID
         else:
             st.active_tokens.append(nxt_tok)
-            piece = self.tokenizer.decode([nxt_tok], skip_special_tokens=True)
-            ev.text_piece = piece
-            if self.on_talker_token and piece:
-                self.on_talker_token(piece)
+            if nxt_tok not in (248068, 248069):
+                piece = self.tokenizer.decode([nxt_tok], skip_special_tokens=True)
+                ev.text_piece = piece
+                if self.on_talker_token and piece:
+                    self.on_talker_token(piece)
         return ev
