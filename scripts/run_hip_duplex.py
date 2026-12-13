@@ -190,9 +190,11 @@ def run_wav_benchmark(
     print("=" * 64, flush=True)
 
 
-def _ensure_bluez_msbc() -> None:
+def _ensure_bluez_msbc() -> tuple[str | None, str | None]:
     """AirPods Pro 2 default to LC3-24kHz HFP on Linux which sends all-zero mic frames;
-    force 16 kHz mSBC HFP automatically if a Bluetooth headset card is active."""
+    force 16 kHz mSBC HFP automatically and return (bluez_source, bluez_sink) if active."""
+    bt_src = None
+    bt_sink = None
     try:
         out = subprocess.check_output(["pactl", "list", "short", "cards"], text=True, stderr=subprocess.DEVNULL)
         for line in out.splitlines():
@@ -204,8 +206,22 @@ def _ensure_bluez_msbc() -> None:
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
                 )
                 print(f"[duplex] Switched {card} -> headset-head-unit-msbc (16 kHz wideband mic)", flush=True)
+        time.sleep(0.3)
+        srcs = subprocess.check_output(["pactl", "list", "short", "sources"], text=True, stderr=subprocess.DEVNULL)
+        for line in srcs.splitlines():
+            parts = line.split("\t")
+            if len(parts) >= 2 and parts[1].startswith("bluez_input."):
+                bt_src = parts[1]
+                break
+        sinks = subprocess.check_output(["pactl", "list", "short", "sinks"], text=True, stderr=subprocess.DEVNULL)
+        for line in sinks.splitlines():
+            parts = line.split("\t")
+            if len(parts) >= 2 and parts[1].startswith("bluez_output."):
+                bt_sink = parts[1]
+                break
     except Exception:
         pass
+    return bt_src, bt_sink
 
 
 def run_live_mic(
@@ -216,10 +232,13 @@ def run_live_mic(
     system_prompt: str,
     kokoro_model: Path | None = None,
     kokoro_voices: Path | None = None,
+    mic_gain: float = 4.0,
 ) -> None:
-    _ensure_bluez_msbc()
+    bt_src, bt_sink = _ensure_bluez_msbc()
+    if bt_src or bt_sink:
+        print(f"[duplex] Audio route: mic={bt_src or '@DEFAULT_SOURCE@'} | speaker={bt_sink or '@DEFAULT_SINK@'} | gain={mic_gain:.1f}x", flush=True)
 
-    # Optional Kokoro ONNX streaming TTS playback via native PipeWire `pw-play` (instant <1ms kill on barge-in!)
+    # Optional Kokoro ONNX streaming TTS playback via native PipeWire `pacat` (instant <1ms kill on barge-in!)
     tts = None
     tts_q: queue.Queue[str | None] = queue.Queue()
     stop_play = threading.Event()
@@ -230,8 +249,7 @@ def run_live_mic(
     if kokoro_model and kokoro_voices and kokoro_model.exists() and kokoro_voices.exists():
         from kokoro_onnx import Kokoro
         tts = Kokoro(str(kokoro_model), str(kokoro_voices))
-        tts.create("Ready.", voice="af_heart", speed=1.05, lang="en-us")
-        print("[duplex] Kokoro ONNX streaming TTS enabled (voice=af_heart, native PipeWire pw-play)", flush=True)
+        print("[duplex] Kokoro ONNX streaming TTS enabled (voice=af_heart, native PipeWire pacat)", flush=True)
 
     def _kill_active_play():
         with play_proc_lock:
@@ -275,9 +293,11 @@ def run_live_mic(
             if stop_play.is_set():
                 continue
             pcm = np.clip(samples, -0.98, 0.98).astype(np.float32).tobytes()
+            cmd = ["pacat", "--playback", "--format=float32le", f"--rate={int(sr)}", "--channels=1", "--latency-msec=40"]
+            if bt_sink:
+                cmd.extend(["-d", bt_sink])
             proc = subprocess.Popen(
-                ["pacat", "--playback", "--format=float32le", f"--rate={int(sr)}", "--channels=1", "--latency-msec=40"],
-                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
             with play_proc_lock:
                 play_proc[0] = proc
@@ -295,6 +315,31 @@ def run_live_mic(
 
     if tts:
         threading.Thread(target=playback_worker, daemon=True).start()
+        # Audible confirmation into AirPods so user immediately knows playback routing is live!
+        speak_chunk("Plato voice is ready.")
+
+    # Lightweight background CPU transcriber (`faster-whisper tiny.en`, zero VRAM!) so we print
+    # exact `[You]: ...` transcripts right after each spoken phrase without stalling the 80 ms loop.
+    user_asr_q: queue.Queue[np.ndarray | None] = queue.Queue()
+    try:
+        from faster_whisper import WhisperModel
+        _wmodel = WhisperModel("tiny.en", device="cpu", compute_type="int8", cpu_threads=4)
+        def _asr_worker():
+            while True:
+                wav = user_asr_q.get()
+                if wav is None:
+                    break
+                try:
+                    segs, _ = _wmodel.transcribe(wav, language="en", beam_size=1, vad_filter=False)
+                    txt = " ".join(s.text.strip() for s in segs).strip()
+                    if txt:
+                        print(f"\nYou: {txt}", flush=True)
+                except Exception:
+                    pass
+        threading.Thread(target=_asr_worker, daemon=True).start()
+        has_user_asr = True
+    except Exception:
+        has_user_asr = False
 
     def on_token(piece: str):
         if not on_token.turn_started:
@@ -305,7 +350,7 @@ def run_live_mic(
             text_buf.append(piece)
             joined = "".join(text_buf)
             words = joined.strip().split()
-            if (any(joined.endswith(p) for p in (".", "!", "?", ",", ";", "\n")) and len(joined.strip()) >= 8) or len(words) >= 8:
+            if (any(joined.endswith(p) for p in (".", "!", "?", ",", ";", "\n")) and len(joined.strip()) >= 4) or len(words) >= 8:
                 speak_chunk(joined)
                 text_buf.clear()
     on_token.turn_started = False  # type: ignore[attr-defined]
@@ -319,10 +364,10 @@ def run_live_mic(
     rt.prefill_system_prompt(system_prompt)
 
     # Native PipeWire/PulseAudio 16 kHz f32le mono capture (verified live on AirPods Pro 2 mSBC!)
-    rec_proc = subprocess.Popen(
-        ["parec", "--format=float32le", f"--rate={SAMPLE_RATE}", "--channels=1", "--latency-msec=40"],
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-    )
+    rec_cmd = ["parec", "--format=float32le", f"--rate={SAMPLE_RATE}", "--channels=1", "--latency-msec=40"]
+    if bt_src:
+        rec_cmd.extend(["-d", bt_src])
+    rec_proc = subprocess.Popen(rec_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     assert rec_proc.stdout is not None
     audio_q: queue.Queue[np.ndarray] = queue.Queue()
     chunk_bytes = FRAME_SAMPLES * 4  # 1280 float32 samples = 80 ms
@@ -336,30 +381,68 @@ def run_live_mic(
 
     threading.Thread(target=rec_reader, daemon=True).start()
 
-    hist = np.zeros(FRAME_SAMPLES * 60, dtype=np.float32)
+    # Wait ~1.2s for Bluetooth SCO link wakeup so we don't feed dead zero frames into Plato!
+    print("[duplex] Waiting for AirPods SCO mic link...", flush=True)
+    for _ in range(15):
+        c = audio_q.get()
+        if float(np.max(np.abs(c))) > 1e-5:
+            break
+
+    # VERIFIED growing causal window (starts with 1 lag frame of silence, NO 4.8s zero-pad prefix!)
+    # Grows cleanly up to 64 frames (5.12s) matching training/batch Nemotron chunk phase.
+    max_win_samples = FRAME_SAMPLES * 64
+    audio_buf = np.zeros(FRAME_SAMPLES, dtype=np.float32)  # USER_FRAME_LAG = 1 frame
+
     print("\n[LIVE FULL-DUPLEX READY] Talk into your AirPods (Ctrl+C to quit)...", flush=True)
     try:
         frame_count = 0
+        was_talking = False
+        speech_chunks: list[np.ndarray] = []
+        silence_run = 0
         while True:
             chunk = audio_q.get()
             while audio_q.qsize() > 2:
                 chunk = audio_q.get_nowait()
-            hist = np.roll(hist, -len(chunk))
-            hist[-len(chunk):] = chunk
+            raw_rms = float(np.sqrt(np.mean(chunk ** 2)))
+            # Gentle noise gate + AirPods gain normalization toward training RMS (~0.06)
+            if raw_rms < 0.0008:
+                scaled = np.zeros_like(chunk)
+            else:
+                scaled = np.tanh(chunk * mic_gain * 1.1) / 1.1
+            eff_rms = float(np.sqrt(np.mean(scaled ** 2)))
+            is_talking = eff_rms >= 0.012
+            if is_talking:
+                if not was_talking and not rt.state.is_open:
+                    print(f"\n[mic hearing speech rms={eff_rms:.3f}...]", flush=True)
+                speech_chunks.append(scaled)
+                silence_run = 0
+            elif speech_chunks:
+                speech_chunks.append(scaled)
+                silence_run += 1
+                # After ~0.48s pause (6 frames), send captured utterance to background CPU Whisper
+                if silence_run >= 6 or len(speech_chunks) >= 120:
+                    if has_user_asr and len(speech_chunks) >= 4:
+                        user_asr_q.put(np.concatenate(speech_chunks))
+                    speech_chunks.clear()
+                    silence_run = 0
+            was_talking = is_talking
+
+            audio_buf = np.concatenate([audio_buf, scaled])
+            if len(audio_buf) > max_win_samples:
+                audio_buf = audio_buf[-max_win_samples:]
+
             frame_count += 1
             t_step = time.perf_counter()
-            wav_t = torch.from_numpy(hist)[None].to(device)
-            wlen = torch.tensor([len(hist)], dtype=torch.long, device=device)
+            wav_t = torch.from_numpy(audio_buf)[None].to(device)
+            wlen = torch.tensor([len(audio_buf)], dtype=torch.long, device=device)
             with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
                 enc_all, _ = encoder.encode_batch(wav_t, wlen)
-            # Use frame -2 to match training's USER_FRAME_LAG = 1 (80 ms)
             ef = enc_all[0, -2 if enc_all.shape[1] >= 2 else -1].float()
             ev = rt.step_audio_frame(ef)
             step_ms = (time.perf_counter() - t_step) * 1000.0
-            if frame_count % 25 == 0 and not rt.state.is_open:
-                rms = float(np.sqrt(np.mean(chunk ** 2)))
+            if frame_count % 40 == 0 and not rt.state.is_open:
                 print(
-                    f"  [listening f={frame_count:04d} | mic_rms={rms:.4f} | y={ev.yield_prob:.2f} | {step_ms:.1f}ms]",
+                    f"  [listening f={frame_count:04d} | raw_rms={raw_rms:.4f} -> {eff_rms:.4f} | y={ev.yield_prob:.2f} | {step_ms:.1f}ms]",
                     flush=True,
                 )
             if ev.turn_finished:
@@ -387,7 +470,8 @@ def main() -> None:
     ap.add_argument("--nemo", type=Path, default=DEFAULT_NEMO)
     ap.add_argument("--wav", type=Path, default=None, help="Offline replay/benchmark WAV file (uses channel 0)")
     ap.add_argument("--max-frames", type=int, default=350)
-    ap.add_argument("--yield-threshold", type=float, default=0.15)
+    ap.add_argument("--yield-threshold", type=float, default=0.25)
+    ap.add_argument("--mic-gain", type=float, default=4.0)
     ap.add_argument("--system", type=str, default=DEFAULT_SYSTEM_PROMPT)
     ap.add_argument("--kokoro-model", type=Path, default=Path("/mnt/e/models/plato-duplex/kokoro/kokoro-v1.0.onnx"))
     ap.add_argument("--kokoro-voices", type=Path, default=Path("/mnt/e/models/plato-duplex/kokoro/voices-v1.0.bin"))
@@ -431,6 +515,7 @@ def main() -> None:
                 system_prompt=args.system,
                 kokoro_model=args.kokoro_model,
                 kokoro_voices=args.kokoro_voices,
+                mic_gain=args.mic_gain,
             )
     finally:
         bridge.close()
