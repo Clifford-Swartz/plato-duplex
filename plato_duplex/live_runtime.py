@@ -295,7 +295,8 @@ class DesktopDuplexRuntime:
                     break
             ev.gear2_tool_call = self.tokenizer.decode(tool_toks, skip_special_tokens=False)
             if st.prev_token_id == IM_END_ID:
-                st.is_open = False
+                st.is_speaking = False
+                st.active_tokens.clear()
                 ev.turn_finished = True
             return ev
 
@@ -329,7 +330,8 @@ class DesktopDuplexRuntime:
                             break
                     ev.gear2_tool_call = self.tokenizer.decode(tool_toks, skip_special_tokens=False)
                     if st.prev_token_id == IM_END_ID:
-                        st.is_open = False
+                        st.is_speaking = False
+                        st.active_tokens.clear()
                         ev.turn_finished = True
                     break
                 if btok in (IM_END_ID, PAD_TOKEN_ID):
