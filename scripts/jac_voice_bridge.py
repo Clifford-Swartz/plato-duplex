@@ -88,47 +88,57 @@ QA_VOICE_SYSTEM_PROMPT = (
     "(files, folders, shell, opening panels, hardware, PCBs), say 'Let me check that.' so your local tool runner can fetch it."
 )
 
-# Phrases Plato naturally speaks when handing a live/local task off to our local op=3 Gear-2 tool agent
-_DELEGATE_ACK_RE = re.compile(
-    r"\b("
-    r"let me (look|check|pull|open|run|find|see|grab|get|fetch|search|inspect|list|"
-    r"create|write|make|build|generate|code|draft|start|set up|put together|do|try)|"
-    r"i'?ll (look|check|pull|open|run|find|get|fetch|search|grab|handle|take a look|"
-    r"create|write|make|build|generate|code|draft|start|set up|put together)|"
-    r"looking that up|checking that|checking now|pulling that up|on it|"
-    r"one (moment|second|sec)|hold on|hang on|give me a (second|sec|moment)|"
-    r"i'?m (checking|looking|opening|running|fetching|creating|writing|building|making|generating|coding|working on)|"
-    r"(don'?t|do not) have (live |internet |real[- ]?time )?access|"
-    r"can'?t (check|access|see|open|browse) (live|real[- ]?time|your|local|the current|files|folders)"
-    r")\b",
-    re.IGNORECASE,
+# Model-driven Gear-2 router prompt (zero regexes!): runs on resident Qwen4-35B-A3B via op=3
+# in ~60 ms once per completed turn to decide DONE vs TOOL vs THINK with full context awareness.
+ROUTER_SYSTEM_PROMPT = (
+    "You are the action router for JAC, a local Pop!_OS Linux desktop & electrical engineering assistant "
+    "with tools for shell, files, code execution, web/weather search, browser, PCB/schematic/CAD panels, "
+    "Microchip datasheets, and an MCU simulator.\n"
+    "Inspect the recent voice conversation below (note: speech recognition may have minor typos like 'PyCon' for 'Python'). "
+    "Look at the user's latest request and the voice assistant's immediate reply.\n"
+    "Reply with ONLY ONE word:\n"
+    "- DONE: the voice reply already fully and accurately answered the user (general knowledge, chit-chat, or a direct explanation that needs no tools).\n"
+    "- TOOL: requires running a local tool, fetching live/current info (weather, web, files, folders, git, system state), opening a UI panel, or fulfilling an unfinished promise to check/open/run something.\n"
+    "- THINK: requires writing/editing/debugging code or scripts, building a simulation/app, PCB/schematic/circuit/firmware/MCU design, datasheet analysis, or multi-step engineering work."
 )
 
 
-# Direct user-action intent detector (catches tool requests even if Gear-1 tries to bluff!)
-_USER_ACTION_RE = re.compile(
-    r"\b("
-    r"(write|make|build|create|code|generate|draft)\b.{0,45}\b"
-    r"(python|pycon|rust|c\+\+|bash|html|js|javascript|script|program|code|firmware|file|simulation|sim|app|game|pcb|schematic|circuit|board)|"
-    r"(run|execute|launch) (it|that|the |this )|"
-    r"open (the )?(pcb|schematic|sim|simulator|browser|cad|models|settings|datasheet)|"
-    r"what('?s| is) the (weather|temperature|forecast|stock price|price of)|"
-    r"(list|show|check|what) (files|folders|directories|is in my|is on my desktop|git status)|"
-    r"(find|search|compare) .*(microchip|mcu|datasheet|cortex|pic|avr|sam[dl])|"
-    r"(drop|add|build) .*(pcb|schematic|circuit|mcu|board)|"
-    r"(python|script|program|simulation|pcb|schematic)\b.{0,30}\b(talking about|asked|requested|mentioned)"
-    r")\b",
-    re.IGNORECASE,
-)
-
-# Complex requests benefit from brief Qwen4 <think> reasoning in Gear-2 (fast at 400+ tok/s with DFlash2!)
-_COMPLEX_GEAR2_RE = re.compile(
-    r"\b("
-    r"write|program|script|simulation|physics|refactor|debug|fix|code|firmware|"
-    r"pcb|schematic|circuit|datasheet|microchip|mcu|compare|power budget|register|pinout"
-    r")\b",
-    re.IGNORECASE,
-)
+def classify_turn_with_qwen4(
+    tok: Any,
+    bridge: Any,
+    recent_turns: list[tuple[str, str]],
+) -> tuple[str, float]:
+    """Run a ~60 ms 1-word op=3 classification on the resident Qwen4-35B-A3B weights.
+    Returns (label in {'DONE', 'TOOL', 'THINK'}, elapsed_ms)."""
+    lines: list[str] = []
+    for role, txt in recent_turns[-6:]:
+        tag = "User" if role == "user" else "Voice Assistant"
+        lines.append(f"{tag}: {txt}")
+    convo = "\n".join(lines).strip()
+    if not convo:
+        return "DONE", 0.0
+    msgs = [
+        {"role": "system", "content": ROUTER_SYSTEM_PROMPT},
+        {"role": "user", "content": convo},
+    ]
+    p_ids = tok.apply_chat_template(
+        msgs,
+        add_generation_prompt=True,
+        enable_thinking=False,
+        tokenize=True,
+    )
+    if not isinstance(p_ids, list):
+        p_ids = list(p_ids["input_ids"])
+    t0 = time.perf_counter()
+    out_ids = bridge.gear2_generate(p_ids, max_new=4, stop_ids=[IM_END_ID])
+    dt_ms = (time.perf_counter() - t0) * 1000.0
+    raw = _strip_special_and_think(tok.decode(out_ids, skip_special_tokens=False)).upper()
+    first = raw.split()[0].strip(".,:;!?\"'") if raw else "DONE"
+    if first.startswith("THINK"):
+        return "THINK", dt_ms
+    if first.startswith("TOOL"):
+        return "TOOL", dt_ms
+    return "DONE", dt_ms
 
 
 def _coerce_param(raw_val: str) -> Any:
@@ -517,9 +527,8 @@ def main() -> int:
         # --- Local Gear-2 (`op == 3`) Tool-Calling State Machine ---
         active_g2: list[Gear2Task | None] = [None]
         user_text_counter = [0]
-        pending_ack_deadline: list[float] = [0.0]
-        pending_ack_user_ts: list[float] = [0.0]
-        last_g2_transcript_ts: list[float] = [0.0]
+        pending_route_deadline: list[float] = [0.0]
+        last_routed_transcript_ts: list[float] = [0.0]
         last_assistant_done_ts: list[float] = [0.0]
 
         def finish_gear2_with_summary(summary: str, *, ok: bool = True) -> None:
@@ -637,23 +646,23 @@ def main() -> int:
                 else:
                     merged.append({"role": role, "content": txt})
             clean_extra = extra_req.strip()
+            # Drop trailing Gear-1 placeholder ack before checking clean_extra so we never duplicate the user turn
+            while merged and merged[-1]["role"] != "user":
+                merged.pop()
             if clean_extra:
                 if merged and merged[-1]["role"] == "user":
                     if clean_extra not in merged[-1]["content"]:
                         merged[-1]["content"] += " " + clean_extra
                 else:
                     merged.append({"role": "user", "content": clean_extra})
-            # Ensure last message is user
-            while merged and merged[-1]["role"] != "user":
-                merged.pop()
             if not merged:
                 merged = [{"role": "user", "content": clean_extra or "Help with the user's last request."}]
             full_user_req = merged[-1]["content"]
             return full_user_req, [{"role": "system", "content": build_gear2_system_prompt()}] + merged
 
-        def start_gear2_delegation(task_text: str, *, inject_delegate_call: bool) -> None:
+        def start_gear2_delegation(task_text: str, *, inject_delegate_call: bool, use_thinking: bool = False) -> None:
             with latest_transcript_lock:
-                last_g2_transcript_ts[0] = max(last_g2_transcript_ts[0], float(latest_transcript[1]))
+                last_routed_transcript_ts[0] = max(last_routed_transcript_ts[0], float(latest_transcript[1]))
             full_req, msgs = _build_gear2_messages(task_text)
             if not full_req.strip():
                 return
@@ -666,9 +675,26 @@ def main() -> int:
             active_g2[0] = Gear2Task(
                 task_text=full_req,
                 messages=msgs,
-                use_thinking=bool(_COMPLEX_GEAR2_RE.search(full_req)),
+                use_thinking=use_thinking,
             )
             step_gear2()
+
+        def route_completed_turn(lt_text: str, lt_ts: float) -> None:
+            """Ask resident Qwen4-35B-A3B (op=3, ~60 ms, zero regexes) whether this turn is DONE, TOOL, or THINK."""
+            if not lt_text.strip() or lt_ts <= last_routed_transcript_ts[0]:
+                return
+            last_routed_transcript_ts[0] = lt_ts
+            with latest_transcript_lock:
+                recent_pairs = [(r, t) for r, t, _ in dialogue_log[-6:]]
+            try:
+                decision, dt_ms = classify_turn_with_qwen4(tok, bridge, recent_pairs)
+                _drain_stale_audio_after_gear2()
+                print(f"[router] {decision} in {dt_ms:.0f}ms | user={lt_text[:100]!r}", file=sys.stderr, flush=True)
+            except Exception as e:
+                print(f"[router err] {e}", file=sys.stderr, flush=True)
+                return
+            if decision in ("TOOL", "THINK"):
+                start_gear2_delegation(lt_text, inject_delegate_call=True, use_thinking=(decision == "THINK"))
 
         rec_cmd = ["parec", "--format=float32le", f"--rate={SAMPLE_RATE}", "--channels=1", "--latency-msec=40"]
         if bt_src:
@@ -729,11 +755,11 @@ def main() -> int:
                     rt.state.is_speaking = False
                     rt.state.yield_consumed = True
                     active_g2[0] = None
-                    pending_ack_deadline[0] = 0.0
+                    pending_route_deadline[0] = 0.0
                 elif ctype == "reset":
                     flush_audio(notify_barge_in=False)
                     active_g2[0] = None
-                    pending_ack_deadline[0] = 0.0
+                    pending_route_deadline[0] = 0.0
                     recent_history = []
                     with latest_transcript_lock:
                         dialogue_log.clear()
@@ -753,6 +779,7 @@ def main() -> int:
                             latest_transcript[0] = utext
                             latest_transcript[1] = now_t
                             dialogue_log.append(("user", utext, now_t))
+                        transcript_event.set()
                         rt.inject_user_text(user_text_counter[0], utext)
                         ev0 = rt.open_assistant_reply()
                         if ev0.turn_finished:
@@ -763,7 +790,12 @@ def main() -> int:
                                 turn_started[0] = False
                                 full = "".join(turn_full_text)
                                 turn_full_text.clear()
+                                if full.strip():
+                                    with latest_transcript_lock:
+                                        dialogue_log.append(("assistant", full.strip(), time.monotonic()))
                                 emit({"type": "assistant_done", "text": full})
+                                last_assistant_done_ts[0] = time.monotonic()
+                                pending_route_deadline[0] = time.monotonic() + 0.05
                 elif ctype == "tool_response":
                     t_id = str(cmsg.get("id") or "")
                     t_name = str(cmsg.get("name") or "")
@@ -789,25 +821,23 @@ def main() -> int:
             if not running:
                 break
 
-            # Fire pending delegation ack handoff once Whisper transcript is ready (or after 320ms wait)
-            if pending_ack_deadline[0] > 0.0 and active_g2[0] is None:
+            # Model-driven Qwen4 DONE/TOOL/THINK router: runs once per completed turn as soon as Whisper transcript lands
+            if pending_route_deadline[0] > 0.0 and active_g2[0] is None and not rt.state.is_speaking:
                 now_m = time.monotonic()
                 with latest_transcript_lock:
                     lt_text, lt_ts = str(latest_transcript[0]), float(latest_transcript[1])
-                fresh = lt_text and (lt_ts >= pending_ack_user_ts[0] - 8.0)
-                if (fresh and transcript_event.is_set()) or now_m >= pending_ack_deadline[0]:
-                    pending_ack_deadline[0] = 0.0
-                    if fresh:
-                        print(f"[duplex] Ack-triggered Gear-2 delegation: {lt_text!r}", file=sys.stderr, flush=True)
-                        start_gear2_delegation(lt_text, inject_delegate_call=True)
+                unrouted = bool(lt_text and lt_ts > last_routed_transcript_ts[0] and (now_m - lt_ts) <= 15.0)
+                if (unrouted and transcript_event.is_set()) or now_m >= pending_route_deadline[0]:
+                    pending_route_deadline[0] = 0.0
+                    if unrouted:
+                        route_completed_turn(lt_text, lt_ts)
             elif active_g2[0] is None and not rt.state.is_speaking and last_assistant_done_ts[0] > 0.0:
                 now_m = time.monotonic()
-                if (now_m - last_assistant_done_ts[0]) <= 3.0:
+                if (now_m - last_assistant_done_ts[0]) <= 3.5:
                     with latest_transcript_lock:
                         lt_text, lt_ts = str(latest_transcript[0]), float(latest_transcript[1])
-                    if lt_text and lt_ts > last_g2_transcript_ts[0] and (now_m - lt_ts) <= 10.0 and _USER_ACTION_RE.search(lt_text):
-                        print(f"[duplex] Late-ASR action-triggered Gear-2 delegation: {lt_text!r}", file=sys.stderr, flush=True)
-                        start_gear2_delegation(lt_text, inject_delegate_call=True)
+                    if lt_text and lt_ts > last_routed_transcript_ts[0] and (now_m - lt_ts) <= 15.0:
+                        route_completed_turn(lt_text, lt_ts)
 
             try:
                 chunk = audio_q.get(timeout=0.15)
@@ -862,7 +892,7 @@ def main() -> int:
                 print(f"[duplex slow] f={frame_count} step={step_ms:.1f}ms rms={eff_rms:.3f}", file=sys.stderr, flush=True)
 
             if ev.gear2_tool_call:
-                pending_ack_deadline[0] = 0.0
+                pending_route_deadline[0] = 0.0
                 parsed = parse_duplex_tool_call(ev.gear2_tool_call)
                 if parsed is not None:
                     fn_name, fn_args = parsed
@@ -874,7 +904,7 @@ def main() -> int:
                             rt.inject_tool_event("result stopped", "Cancelled by user.")
                         elif d_text:
                             print(f"[duplex] Native <tool_call> delegate({kind}): {d_text!r}", file=sys.stderr, flush=True)
-                            start_gear2_delegation(d_text, inject_delegate_call=False)
+                            start_gear2_delegation(d_text, inject_delegate_call=False, use_thinking=(kind == "task"))
                     else:
                         # Direct JAC tool call emitted natively!
                         call_id = f"vcall_{uuid.uuid4().hex[:12]}"
@@ -903,26 +933,13 @@ def main() -> int:
                                 del dialogue_log[:-24]
                     emit({"type": "assistant_done", "text": full})
                     last_assistant_done_ts[0] = time.monotonic()
-                    # Trigger local DFlash2 Gear-2 agent if:
-                    #  1. Plato spoke a delegation ack / can't-access phrase, OR
-                    #  2. The user's latest spoken request explicitly asked for code/tools/live data
-                    #     (eliminates Gear-1 bluffing an answer from memory!)
-                    with latest_transcript_lock:
-                        _lt_txt = str(latest_transcript[0])
-                        _lt_ts = float(latest_transcript[1])
-                    user_asked_action = bool(
-                        _lt_txt
-                        and _lt_ts > last_g2_transcript_ts[0]
-                        and (time.monotonic() - _lt_ts) <= 12.0
-                        and _USER_ACTION_RE.search(_lt_txt)
-                    )
-                    if active_g2[0] is None and (_DELEGATE_ACK_RE.search(full) or user_asked_action):
+                    # Arm model-driven Qwen4 DONE/TOOL/THINK router once Gear-1 finishes replying
+                    if active_g2[0] is None:
                         if has_user_asr and len(speech_chunks) >= 4:
                             user_asr_q.put(np.concatenate(speech_chunks))
                             speech_chunks.clear()
                             silence_run = 0
-                        pending_ack_user_ts[0] = time.monotonic()
-                        pending_ack_deadline[0] = time.monotonic() + 0.55
+                        pending_route_deadline[0] = time.monotonic() + 0.55
 
             cur_state = (
                 "muted"
