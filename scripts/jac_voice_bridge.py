@@ -98,9 +98,10 @@ ROUTER_SYSTEM_PROMPT = (
     "Compare what the User actually asked against what the Voice Assistant just replied.\n"
     "Reply with ONLY ONE word:\n"
     "- DONE: the Voice Assistant reply already accurately and directly answered the User's actual question (e.g. correct general knowledge, chit-chat, or explanation that needs no tools).\n"
-    "- TOOL: requires running a local tool, fetching live/current info (weather, web, files, folders, git, system state), opening a UI panel, fulfilling an unfinished promise to check/open/run something, OR correcting the Voice Assistant because it misheard the User or answered a different question than asked (e.g. answered 'capital' when the User asked 'currency', or ignored a User correction).\n"
+    "- CORRECT: the Voice Assistant misheard the User or answered a different general-knowledge question than asked (e.g. answered 'Nvidia' when asked 'NASDAQ', or 'capital' when asked 'currency', or ignored a User correction), and NO local computer/web tool is needed to fix the answer.\n"
+    "- TOOL: requires running a local tool, fetching live/current info (weather, web, files, folders, git, system state), opening a UI panel, or fulfilling an unfinished promise to check/open/run something.\n"
     "- THINK: requires writing/editing/debugging code or scripts, building a simulation/app, PCB/schematic/circuit/firmware/MCU design, datasheet analysis, or multi-step engineering work.\n"
-    "If there is no Voice Assistant reply after the User's latest message, reply TOOL or THINK (never DONE)."
+    "If there is no Voice Assistant reply after the User's latest message, reply CORRECT, TOOL, or THINK (never DONE)."
 )
 
 
@@ -109,8 +110,8 @@ def classify_turn_with_qwen4(
     bridge: Any,
     recent_turns: list[tuple[str, str]],
 ) -> tuple[str, float]:
-    """Run a ~60 ms 1-word op=3 classification on the resident Qwen4-35B-A3B weights.
-    Returns (label in {'DONE', 'TOOL', 'THINK'}, elapsed_ms)."""
+    """Run a ~60-240 ms 1-word op=3 classification on the resident Qwen4-35B-A3B weights.
+    Returns (label in {'DONE', 'CORRECT', 'TOOL', 'THINK'}, elapsed_ms)."""
     lines: list[str] = []
     for role, txt in recent_turns[-6:]:
         tag = "User" if role == "user" else "Voice Assistant"
@@ -139,6 +140,8 @@ def classify_turn_with_qwen4(
         return "THINK", dt_ms
     if first.startswith("TOOL"):
         return "TOOL", dt_ms
+    if first.startswith("CORR"):
+        return "CORRECT", dt_ms
     return "DONE", dt_ms
 
 
@@ -211,22 +214,53 @@ def _strip_special_and_think(text: str) -> str:
     return " ".join(s.split()).strip()
 
 
+def _trim_desc(desc: Any, limit: int) -> str:
+    s = " ".join(str(desc or "").split()).strip()
+    if len(s) <= limit:
+        return s
+    dot = s.find(". ")
+    if 16 <= dot <= limit:
+        return s[: dot + 1]
+    return s[: limit - 1].rstrip() + "…"
+
+
+def _compact_params(params: Any) -> dict[str, Any]:
+    if not isinstance(params, dict):
+        return {"type": "object", "properties": {}}
+    props = params.get("properties")
+    if not isinstance(props, dict):
+        return params
+    c_props: dict[str, Any] = {}
+    for k, v in props.items():
+        if isinstance(v, dict):
+            cv = dict(v)
+            if "description" in cv:
+                cv["description"] = _trim_desc(cv["description"], 64)
+            c_props[k] = cv
+        else:
+            c_props[k] = v
+    out = dict(params)
+    out["properties"] = c_props
+    return out
+
+
 def _normalize_tools_for_template(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for t in tools:
         if not isinstance(t, dict):
             continue
-        if t.get("type") == "function" and isinstance(t.get("function"), dict):
-            out.append(t)
-        elif "name" in t:
-            out.append({
-                "type": "function",
-                "function": {
-                    "name": t["name"],
-                    "description": t.get("description", ""),
-                    "parameters": t.get("parameters", {"type": "object", "properties": {}}),
-                },
-            })
+        fn = t.get("function") if (t.get("type") == "function" and isinstance(t.get("function"), dict)) else t
+        name = fn.get("name")
+        if not name:
+            continue
+        out.append({
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": _trim_desc(fn.get("description", ""), 120),
+                "parameters": _compact_params(fn.get("parameters", {"type": "object", "properties": {}})),
+            },
+        })
     return out
 
 
@@ -239,6 +273,7 @@ class Gear2Task:
     steps: int = 0
     max_steps: int = 16
     use_thinking: bool = False
+    include_tools: bool = True
 
 
 def main() -> int:
@@ -503,10 +538,19 @@ def main() -> int:
                             wav,
                             language="en",
                             beam_size=1,
-                            vad_filter=False,
-                            initial_prompt="Python, PyGame, JAC, KiCad, PCB, MCU, Microchip, ATSAML21, PIC32CM, Qwen4, Plato, Linux, Pop!_OS.",
+                            vad_filter=True,
+                            condition_on_previous_text=False,
+                            no_speech_threshold=0.6,
                         )
                         txt = " ".join(s.text.strip() for s in segs).strip()
+                        low_t = txt.lower().strip(" .!?")
+                        if low_t in (
+                            "thanks for watching",
+                            "thank you for watching",
+                            "subtitles by the amara.org community",
+                            "you",
+                        ):
+                            txt = ""
                         if txt:
                             now_t = time.monotonic()
                             with latest_transcript_lock:
@@ -612,7 +656,7 @@ def main() -> int:
             try:
                 # Use brief Qwen4 reasoning on complex coding/EE/PCB tasks (fast at ~400+ tok/s with DFlash2!)
                 tpl_kwargs: dict[str, Any] = {
-                    "tools": gear2_tools if gear2_tools else None,
+                    "tools": (gear2_tools if (task.include_tools and gear2_tools) else None),
                     "add_generation_prompt": True,
                     "tokenize": True,
                 }
@@ -692,7 +736,13 @@ def main() -> int:
             full_user_req = merged[-1]["content"]
             return full_user_req, [{"role": "system", "content": build_gear2_system_prompt()}] + merged
 
-        def start_gear2_delegation(task_text: str, *, inject_delegate_call: bool, use_thinking: bool = False) -> None:
+        def start_gear2_delegation(
+            task_text: str,
+            *,
+            inject_delegate_call: bool,
+            use_thinking: bool = False,
+            include_tools: bool = True,
+        ) -> None:
             with latest_transcript_lock:
                 last_routed_transcript_ts[0] = max(last_routed_transcript_ts[0], float(latest_transcript[1]))
             full_req, msgs = _build_gear2_messages(task_text)
@@ -708,11 +758,12 @@ def main() -> int:
                 task_text=full_req,
                 messages=msgs,
                 use_thinking=use_thinking,
+                include_tools=include_tools,
             )
             step_gear2()
 
         def route_completed_turn(lt_text: str, lt_ts: float) -> None:
-            """Ask resident Qwen4-35B-A3B (op=3, ~60 ms, zero regexes) whether this turn is DONE, TOOL, or THINK."""
+            """Ask resident Qwen4-35B-A3B (op=3, ~240 ms, zero regexes) whether this turn is DONE, CORRECT, TOOL, or THINK."""
             if not lt_text.strip() or lt_ts <= last_routed_transcript_ts[0]:
                 return
             last_routed_transcript_ts[0] = lt_ts
@@ -725,8 +776,10 @@ def main() -> int:
             except Exception as e:
                 print(f"[router err] {e}", file=sys.stderr, flush=True)
                 return
-            if decision in ("TOOL", "THINK"):
-                start_gear2_delegation(lt_text, inject_delegate_call=True, use_thinking=(decision == "THINK"))
+            if decision == "CORRECT":
+                start_gear2_delegation(lt_text, inject_delegate_call=True, use_thinking=False, include_tools=False)
+            elif decision in ("TOOL", "THINK"):
+                start_gear2_delegation(lt_text, inject_delegate_call=True, use_thinking=(decision == "THINK"), include_tools=True)
 
         rec_cmd = ["parec", "--format=float32le", f"--rate={SAMPLE_RATE}", "--channels=1", "--latency-msec=40"]
         if bt_src:
@@ -761,6 +814,7 @@ def main() -> int:
         was_talking = False
         pre_roll: list[np.ndarray] = []  # 3-frame (240ms) pre-roll so Whisper never chops first syllable!
         speech_chunks: list[np.ndarray] = []
+        active_voice_frames = 0
         silence_run = 0
         user_has_spoken = [False]
         quiet_after_speech = [0]
@@ -948,6 +1002,8 @@ def main() -> int:
             if is_talking:
                 user_has_spoken[0] = True
                 quiet_after_speech[0] = 0
+                if eff_rms >= 0.014:
+                    active_voice_frames += 1
                 if not was_talking and not rt.state.is_speaking:
                     if not speech_chunks:
                         utt_speech_start_ts[0] = time.monotonic()
@@ -963,9 +1019,10 @@ def main() -> int:
                 speech_chunks.append(scaled)
                 silence_run += 1
                 if silence_run >= 6 or len(speech_chunks) >= 120:
-                    if has_user_asr and len(speech_chunks) >= 4:
+                    if has_user_asr and active_voice_frames >= 5 and len(speech_chunks) >= 8:
                         user_asr_q.put(np.concatenate(speech_chunks))
                     speech_chunks.clear()
+                    active_voice_frames = 0
                     silence_run = 0
             else:
                 if user_has_spoken[0]:

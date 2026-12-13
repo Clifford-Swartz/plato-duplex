@@ -378,8 +378,17 @@ def run_live_mic(
                 if wav is None:
                     break
                 try:
-                    segs, _ = _wmodel.transcribe(wav, language="en", beam_size=1, vad_filter=False)
+                    segs, _ = _wmodel.transcribe(
+                        wav,
+                        language="en",
+                        beam_size=1,
+                        vad_filter=True,
+                        condition_on_previous_text=False,
+                        no_speech_threshold=0.6,
+                    )
                     txt = " ".join(s.text.strip() for s in segs).strip()
+                    if txt.lower().strip(" .!?") in ("thanks for watching", "thank you for watching", "you"):
+                        txt = ""
                     if txt:
                         with cli_tx_lock:
                             latest_cli_tx[0] = txt

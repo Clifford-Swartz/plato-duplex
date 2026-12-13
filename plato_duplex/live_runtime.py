@@ -136,6 +136,8 @@ class DuplexSessionState:
     is_speaking: bool = False
     yield_consumed: bool = False
     suppressed_open: bool = False
+    in_think: bool = False
+    spoken_chars: str = ""
     fusion_history: Optional[torch.Tensor] = None       # [1, <=37, 1024]
     yield_audio_buf: list[torch.Tensor] = field(default_factory=list)  # last 38 raw 1024-dim frames
     yield_hidden_buf: list[torch.Tensor] = field(default_factory=list) # last 38 thinker 2048-dim h states
@@ -252,6 +254,8 @@ class DesktopDuplexRuntime:
         st.is_open = True
         st.is_speaking = True
         st.suppressed_open = False
+        st.in_think = False
+        st.spoken_chars = ""
         hdr_ids = (
             [IM_START_ID]
             + self.tokenizer.encode("assistant\n", add_special_tokens=False)
@@ -277,6 +281,7 @@ class DesktopDuplexRuntime:
         st.active_tokens.append(first_tok)
         piece = self.tokenizer.decode([first_tok], skip_special_tokens=True)
         if piece:
+            st.spoken_chars += piece
             ev.text_piece = piece
             if self.on_talker_token:
                 self.on_talker_token(piece)
@@ -353,6 +358,8 @@ class DesktopDuplexRuntime:
             st.is_open = False
             st.is_speaking = False
             st.suppressed_open = False
+            st.in_think = False
+            st.spoken_chars = ""
             st.prev_token_id = PAD_TOKEN_ID
             st.active_tokens.clear()
             if self.on_talker_flush:
@@ -407,73 +414,104 @@ class DesktopDuplexRuntime:
                 ev.turn_finished = True
             return ev
 
-        # Gear-1 spoken token
+        # Gear-1 spoken token: always feed deterministic `<|im_start|>assistant\n<think></think>` header
+        # in one batch so Gear-1 NEVER enters an open `<think>` chain-of-thought on the 12.5 tok/s speech clock!
         if nxt_tok == IM_START_ID:
             st.is_open = True
             st.is_speaking = True
-            st.active_tokens = [nxt_tok]
-            # Zero-time header burst (<|im_start|>assistant\n<think></think><first_word>, closed=False, user=0)
-            burst_pieces: list[str] = []
-            for _ in range(8):
-                t_emb = self._embed([st.prev_token_id])
-                z_u = torch.zeros_like(t_emb)
+            st.in_think = False
+            st.spoken_chars = ""
+            hdr_ids = (
+                [IM_START_ID]
+                + self.tokenizer.encode("assistant\n", add_special_tokens=False)
+                + [248068, 248069]  # <think></think>
+            )
+            st.active_tokens = list(hdr_ids)
+            h_emb = self._embed(hdr_ids)
+            h_zeros = torch.zeros_like(h_emb)
+            h_closed = torch.zeros((1, len(hdr_ids)), dtype=torch.bool, device=self.device)
+            f_h, z_h = self.heads.fusion(h_emb, h_zeros, h_closed, history=st.fusion_history)
+            self._push_fusion_history(z_h)
+            btok, _, _, _ = self.bridge.step_batch(hdr_ids, f_h[0].cpu().numpy())
+            st.prev_token_id = btok
+            st.active_tokens.append(btok)
+            if btok == TOOL_CALL_ID:
                 cl0 = torch.zeros((1, 1), dtype=torch.bool, device=self.device)
-                f_b, z_b = self.heads.fusion(t_emb, z_u, cl0, history=st.fusion_history)
-                self._push_fusion_history(z_b)
-                btok, _, _, _ = self.bridge.step_batch([st.prev_token_id], f_b[0].cpu().numpy())
-                st.prev_token_id = btok
-                st.active_tokens.append(btok)
-                if btok == TOOL_CALL_ID:
-                    # Seamlessly hand off to Gear-2 silent <tool_call> burst
-                    tool_toks = [TOOL_CALL_ID]
-                    for _ in range(256):
-                        te = self._embed([st.prev_token_id])
-                        fb2, zb2 = self.heads.fusion(te, torch.zeros_like(te), cl0, history=st.fusion_history)
-                        self._push_fusion_history(zb2)
-                        bt2, _, _, _ = self.bridge.step_batch([st.prev_token_id], fb2[0].cpu().numpy())
-                        st.prev_token_id = bt2
-                        tool_toks.append(bt2)
-                        if bt2 in (IM_END_ID, PAD_TOKEN_ID):
-                            break
-                    ev.gear2_tool_call = self.tokenizer.decode(tool_toks, skip_special_tokens=False)
-                    if st.prev_token_id == IM_END_ID:
-                        st.is_speaking = False
-                        st.active_tokens.clear()
-                        ev.turn_finished = True
-                    break
-                if btok in (IM_END_ID, PAD_TOKEN_ID):
-                    if btok == IM_END_ID:
-                        st.is_open = False
-                        st.is_speaking = False
-                        ev.turn_finished = True
-                    else:
-                        # False-start header aborted back to PAD listening
-                        st.is_open = False
-                        st.is_speaking = False
-                    break
-                if len(st.active_tokens) >= 6 and btok not in (248068, 248069, 198):
-                    p = self.tokenizer.decode([btok], skip_special_tokens=True)
-                    if p:
-                        burst_pieces.append(p)
-                    break
-            if burst_pieces:
-                piece = "".join(burst_pieces)
-                ev.text_piece = piece
-                if self.on_talker_token:
-                    self.on_talker_token(piece)
+                tool_toks = [TOOL_CALL_ID]
+                for _ in range(256):
+                    te = self._embed([st.prev_token_id])
+                    fb2, zb2 = self.heads.fusion(te, torch.zeros_like(te), cl0, history=st.fusion_history)
+                    self._push_fusion_history(zb2)
+                    bt2, _, _, _ = self.bridge.step_batch([st.prev_token_id], fb2[0].cpu().numpy())
+                    st.prev_token_id = bt2
+                    tool_toks.append(bt2)
+                    if bt2 in (IM_END_ID, PAD_TOKEN_ID):
+                        break
+                ev.gear2_tool_call = self.tokenizer.decode(tool_toks, skip_special_tokens=False)
+                if st.prev_token_id == IM_END_ID:
+                    st.is_speaking = False
+                    st.active_tokens.clear()
+                    ev.turn_finished = True
+            elif btok in (IM_END_ID, PAD_TOKEN_ID):
+                st.is_open = False
+                st.is_speaking = False
+                st.active_tokens.clear()
+                if btok == IM_END_ID:
+                    ev.turn_finished = True
+            else:
+                p = self.tokenizer.decode([btok], skip_special_tokens=True)
+                if p:
+                    st.spoken_chars += p
+                    ev.text_piece = p
+                    if self.on_talker_token:
+                        self.on_talker_token(p)
         elif nxt_tok == IM_END_ID:
             # Keep `st.prev_token_id = IM_END_ID` AND `st.is_open = True` for one frame so the
             # next frame feeds `<|im_end|>` into the model with `is_closed=False` and then closes
             # `st.is_open = False` — matching `train.py` & `generate_audio_demos.py` 1-to-1!
             if st.is_speaking:
                 st.is_speaking = False
+                st.in_think = False
+                st.spoken_chars = ""
                 st.active_tokens.clear()
                 ev.turn_finished = True
         else:
             st.active_tokens.append(nxt_tok)
-            if nxt_tok not in (248068, 248069):
+            if nxt_tok == 248068:
+                st.in_think = True
+            elif nxt_tok == 248069:
+                st.in_think = False
+            elif not st.in_think:
                 piece = self.tokenizer.decode([nxt_tok], skip_special_tokens=True)
-                ev.text_piece = piece
-                if self.on_talker_token and piece:
-                    self.on_talker_token(piece)
+                candidate = st.spoken_chars + piece
+                # Never let Gear-1 read raw markdown code fences out loud or ramble indefinitely at 12.5 tok/s;
+                # cap spoken voice turns cleanly so DFlash2 Gear-2 handles coding/tools at 262 tok/s!
+                hit_code_fence = "```" in candidate
+                hit_len_cap = len(st.active_tokens) >= 96 and any(piece.endswith(c) for c in (".", "!", "?", "\n"))
+                hard_len_cap = len(st.active_tokens) >= 120
+                if hit_code_fence:
+                    clean_tail = piece.replace("`", "")
+                    if clean_tail and self.on_talker_token:
+                        st.spoken_chars += clean_tail
+                        ev.text_piece = clean_tail
+                        self.on_talker_token(clean_tail)
+                    st.prev_token_id = IM_END_ID
+                    st.is_speaking = False
+                    st.in_think = False
+                    st.spoken_chars = ""
+                    st.active_tokens.clear()
+                    ev.turn_finished = True
+                else:
+                    if piece:
+                        st.spoken_chars = candidate
+                        ev.text_piece = piece
+                        if self.on_talker_token:
+                            self.on_talker_token(piece)
+                    if hit_len_cap or hard_len_cap:
+                        st.prev_token_id = IM_END_ID
+                        st.is_speaking = False
+                        st.in_think = False
+                        st.spoken_chars = ""
+                        st.active_tokens.clear()
+                        ev.turn_finished = True
         return ev
