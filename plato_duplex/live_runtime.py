@@ -324,7 +324,12 @@ class DesktopDuplexRuntime:
                 if btok in (IM_END_ID, PAD_TOKEN_ID):
                     if btok == IM_END_ID:
                         st.is_open = False
+                        st.is_speaking = False
                         ev.turn_finished = True
+                    else:
+                        # False-start header aborted back to PAD listening
+                        st.is_open = False
+                        st.is_speaking = False
                     break
                 if len(st.active_tokens) >= 6 and btok not in (248068, 248069, 198):
                     p = self.tokenizer.decode([btok], skip_special_tokens=True)

@@ -190,6 +190,24 @@ def run_wav_benchmark(
     print("=" * 64, flush=True)
 
 
+def _ensure_bluez_msbc() -> None:
+    """AirPods Pro 2 default to LC3-24kHz HFP on Linux which sends all-zero mic frames;
+    force 16 kHz mSBC HFP automatically if a Bluetooth headset card is active."""
+    try:
+        out = subprocess.check_output(["pactl", "list", "short", "cards"], text=True, stderr=subprocess.DEVNULL)
+        for line in out.splitlines():
+            parts = line.split("\t")
+            if len(parts) >= 2 and parts[1].startswith("bluez_card."):
+                card = parts[1]
+                subprocess.run(
+                    ["pactl", "set-card-profile", card, "headset-head-unit-msbc"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+                )
+                print(f"[duplex] Switched {card} -> headset-head-unit-msbc (16 kHz wideband mic)", flush=True)
+    except Exception:
+        pass
+
+
 def run_live_mic(
     rt: DesktopDuplexRuntime,
     encoder: NemotronStreamingEncoder,
@@ -199,107 +217,164 @@ def run_live_mic(
     kokoro_model: Path | None = None,
     kokoro_voices: Path | None = None,
 ) -> None:
-    import sounddevice as sd
+    _ensure_bluez_msbc()
 
-    # Optional Kokoro ONNX streaming TTS playback with instant barge-in flush
+    # Optional Kokoro ONNX streaming TTS playback via native PipeWire `pw-play` (instant <1ms kill on barge-in!)
     tts = None
-    play_q: queue.Queue[np.ndarray | None] = queue.Queue()
+    tts_q: queue.Queue[str | None] = queue.Queue()
     stop_play = threading.Event()
+    play_proc_lock = threading.Lock()
+    play_proc: list[subprocess.Popen | None] = [None]
     text_buf: list[str] = []
 
     if kokoro_model and kokoro_voices and kokoro_model.exists() and kokoro_voices.exists():
         from kokoro_onnx import Kokoro
         tts = Kokoro(str(kokoro_model), str(kokoro_voices))
-        print("[duplex] Kokoro ONNX streaming TTS enabled (voice=af_heart)", flush=True)
+        tts.create("Ready.", voice="af_heart", speed=1.05, lang="en-us")
+        print("[duplex] Kokoro ONNX streaming TTS enabled (voice=af_heart, native PipeWire pw-play)", flush=True)
+
+    def _kill_active_play():
+        with play_proc_lock:
+            p = play_proc[0]
+            if p is not None and p.poll() is None:
+                try:
+                    p.terminate()
+                    p.kill()
+                except Exception:
+                    pass
+            play_proc[0] = None
 
     def flush_audio():
         stop_play.set()
         text_buf.clear()
-        while not play_q.empty():
+        while not tts_q.empty():
             try:
-                play_q.get_nowait()
+                tts_q.get_nowait()
             except queue.Empty:
                 break
-        try:
-            sd.stop()
-        except Exception:
-            pass
+        _kill_active_play()
         print("\n[BARGE-IN] Stopped speaking — listening!", flush=True)
 
     def speak_chunk(text: str):
-        if not tts or not text.strip():
-            return
-        try:
+        if tts and text.strip():
             stop_play.clear()
-            samples, sr = tts.create(text.strip(), voice="af_heart", speed=1.05, lang="en-us")
-            if not stop_play.is_set():
-                play_q.put((samples.astype(np.float32), sr))
-        except Exception as e:
-            print(f"[tts err] {e}", file=sys.stderr)
+            tts_q.put(text.strip())
 
     def playback_worker():
         while True:
-            item = play_q.get()
-            if item is None:
+            text = tts_q.get()
+            if text is None:
                 break
-            samples, sr = item
             if stop_play.is_set():
                 continue
-            sd.play(samples, sr, blocking=False)
-            dur = len(samples) / float(sr)
-            t0 = time.perf_counter()
-            while time.perf_counter() - t0 < dur:
-                if stop_play.is_set():
-                    sd.stop()
-                    break
-                time.sleep(0.015)
+            try:
+                samples, sr = tts.create(text, voice="af_heart", speed=1.05, lang="en-us")
+            except Exception as e:
+                print(f"[tts err] {e}", file=sys.stderr)
+                continue
+            if stop_play.is_set():
+                continue
+            pcm = np.clip(samples, -0.98, 0.98).astype(np.float32).tobytes()
+            proc = subprocess.Popen(
+                ["pacat", "--playback", "--format=float32le", f"--rate={int(sr)}", "--channels=1", "--latency-msec=40"],
+                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            with play_proc_lock:
+                play_proc[0] = proc
+            try:
+                if proc.stdin:
+                    proc.stdin.write(pcm)
+                    proc.stdin.close()
+                proc.wait()
+            except Exception:
+                pass
+            finally:
+                with play_proc_lock:
+                    if play_proc[0] is proc:
+                        play_proc[0] = None
 
     if tts:
         threading.Thread(target=playback_worker, daemon=True).start()
 
     def on_token(piece: str):
+        if not on_token.turn_started:
+            print("\nPlato: ", end="", flush=True)
+            on_token.turn_started = True
         print(piece, end="", flush=True)
         if tts:
             text_buf.append(piece)
             joined = "".join(text_buf)
-            if any(joined.endswith(p) for p in (".", "!", "?", ",", ";", "\n")) and len(joined.strip()) >= 12:
+            words = joined.strip().split()
+            if (any(joined.endswith(p) for p in (".", "!", "?", ",", ";", "\n")) and len(joined.strip()) >= 8) or len(words) >= 8:
                 speak_chunk(joined)
                 text_buf.clear()
+    on_token.turn_started = False  # type: ignore[attr-defined]
+
+    def flush_audio_and_reset():
+        on_token.turn_started = False  # type: ignore[attr-defined]
+        flush_audio()
 
     rt.on_talker_token = on_token
-    rt.on_talker_flush = flush_audio
+    rt.on_talker_flush = flush_audio_and_reset
     rt.prefill_system_prompt(system_prompt)
 
-    # Ring buffer of recent 4.8 s (60 frames) of 16 kHz mic audio for causal sliding Nemotron encoding
+    # Native PipeWire/PulseAudio 16 kHz f32le mono capture (verified live on AirPods Pro 2 mSBC!)
+    rec_proc = subprocess.Popen(
+        ["parec", "--format=float32le", f"--rate={SAMPLE_RATE}", "--channels=1", "--latency-msec=40"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    )
+    assert rec_proc.stdout is not None
     audio_q: queue.Queue[np.ndarray] = queue.Queue()
+    chunk_bytes = FRAME_SAMPLES * 4  # 1280 float32 samples = 80 ms
+
+    def rec_reader():
+        while True:
+            buf = rec_proc.stdout.read(chunk_bytes)
+            if not buf or len(buf) < chunk_bytes:
+                break
+            audio_q.put(np.frombuffer(buf, dtype=np.float32).copy())
+
+    threading.Thread(target=rec_reader, daemon=True).start()
+
     hist = np.zeros(FRAME_SAMPLES * 60, dtype=np.float32)
-
-    def mic_cb(indata, frames, time_info, status):
-        audio_q.put(indata[:, 0].copy())
-
-    print("\n[LIVE FULL-DUPLEX READY] Talk into your mic (Ctrl+C to quit)...", flush=True)
-    with sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="float32", blocksize=FRAME_SAMPLES, callback=mic_cb):
-        try:
-            while True:
-                chunk = audio_q.get()
-                hist = np.roll(hist, -len(chunk))
-                hist[-len(chunk):] = chunk
-                wav_t = torch.from_numpy(hist)[None].to(device)
-                wlen = torch.tensor([len(hist)], dtype=torch.long, device=device)
-                with torch.no_grad():
-                    enc_all, _ = encoder.encode_batch(wav_t, wlen)
-                ev = rt.step_audio_frame(enc_all[0, -1])
-                if ev.token_id == IM_START_ID:
-                    print("\nPlato: ", end="", flush=True)
-                if ev.turn_finished:
-                    if tts and text_buf:
-                        speak_chunk("".join(text_buf))
-                        text_buf.clear()
-                    print("", flush=True)
-        except KeyboardInterrupt:
-            print("\n[duplex] Shutting down cleanly...", flush=True)
-            if tts:
-                play_q.put(None)
+    print("\n[LIVE FULL-DUPLEX READY] Talk into your AirPods (Ctrl+C to quit)...", flush=True)
+    try:
+        frame_count = 0
+        while True:
+            chunk = audio_q.get()
+            while audio_q.qsize() > 2:
+                chunk = audio_q.get_nowait()
+            hist = np.roll(hist, -len(chunk))
+            hist[-len(chunk):] = chunk
+            frame_count += 1
+            t_step = time.perf_counter()
+            wav_t = torch.from_numpy(hist)[None].to(device)
+            wlen = torch.tensor([len(hist)], dtype=torch.long, device=device)
+            with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                enc_all, _ = encoder.encode_batch(wav_t, wlen)
+            # Use frame -2 to match training's USER_FRAME_LAG = 1 (80 ms)
+            ef = enc_all[0, -2 if enc_all.shape[1] >= 2 else -1].float()
+            ev = rt.step_audio_frame(ef)
+            step_ms = (time.perf_counter() - t_step) * 1000.0
+            if frame_count % 25 == 0 and not rt.state.is_open:
+                rms = float(np.sqrt(np.mean(chunk ** 2)))
+                print(
+                    f"  [listening f={frame_count:04d} | mic_rms={rms:.4f} | y={ev.yield_prob:.2f} | {step_ms:.1f}ms]",
+                    flush=True,
+                )
+            if ev.turn_finished:
+                if tts and text_buf:
+                    speak_chunk("".join(text_buf))
+                    text_buf.clear()
+                on_token.turn_started = False  # type: ignore[attr-defined]
+                print("", flush=True)
+    except KeyboardInterrupt:
+        print("\n[duplex] Shutting down cleanly...", flush=True)
+    finally:
+        rec_proc.terminate()
+        _kill_active_play()
+        if tts:
+            tts_q.put(None)
 
 
 def main() -> None:
