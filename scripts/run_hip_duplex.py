@@ -367,9 +367,11 @@ def run_live_mic(
     # Lightweight background CPU transcriber (`faster-whisper tiny.en`, zero VRAM!) so we print
     # exact `[You]: ...` transcripts right after each spoken phrase without stalling the 80 ms loop.
     user_asr_q: queue.Queue[np.ndarray | None] = queue.Queue()
+    latest_cli_tx = ["", 0.0]
+    cli_tx_lock = threading.Lock()
     try:
         from faster_whisper import WhisperModel
-        _wmodel = WhisperModel("tiny.en", device="cpu", compute_type="int8", cpu_threads=4)
+        _wmodel = WhisperModel("small.en", device="cpu", compute_type="int8", cpu_threads=6)
         def _asr_worker():
             while True:
                 wav = user_asr_q.get()
@@ -379,6 +381,9 @@ def run_live_mic(
                     segs, _ = _wmodel.transcribe(wav, language="en", beam_size=1, vad_filter=False)
                     txt = " ".join(s.text.strip() for s in segs).strip()
                     if txt:
+                        with cli_tx_lock:
+                            latest_cli_tx[0] = txt
+                            latest_cli_tx[1] = time.monotonic()
                         print(f"\nYou: {txt}", flush=True)
                 except Exception:
                     pass
@@ -387,10 +392,13 @@ def run_live_mic(
     except Exception:
         has_user_asr = False
 
+    last_open_ts = [0.0]
+
     def on_token(piece: str):
         if not on_token.turn_started:
             print("\nPlato: ", end="", flush=True)
             on_token.turn_started = True
+            last_open_ts[0] = time.monotonic()
         print(piece, end="", flush=True)
         if tts:
             text_buf.append(piece)
@@ -450,7 +458,32 @@ def run_live_mic(
         silence_run = 0
         user_has_spoken = False
         quiet_after_speech = 0
+        utt_start_ts = 0.0
+        last_wake_ts = 0.0
+        wake_counter = 0
         while True:
+            if (
+                not rt.state.is_open
+                and not rt.state.is_speaking
+                and quiet_after_speech >= 7
+            ):
+                with cli_tx_lock:
+                    lt_txt, lt_ts = str(latest_cli_tx[0]), float(latest_cli_tx[1])
+                replied = utt_start_ts > 0.0 and last_open_ts[0] >= (utt_start_ts - 0.15)
+                if not replied and lt_txt.strip() and lt_ts > last_wake_ts and (time.monotonic() - lt_ts) <= 12.0:
+                    last_wake_ts = lt_ts
+                    user_has_spoken = False
+                    quiet_after_speech = 0
+                    wake_counter += 1
+                    rt.inject_user_text(wake_counter, lt_txt)
+                    ev0 = rt.open_assistant_reply()
+                    if ev0.turn_finished:
+                        if tts and text_buf:
+                            speak_chunk("".join(text_buf))
+                            text_buf.clear()
+                        on_token.turn_started = False  # type: ignore[attr-defined]
+                        print("", flush=True)
+
             chunk = audio_q.get()
             while audio_q.qsize() > 6:
                 chunk = audio_q.get_nowait()
@@ -462,6 +495,8 @@ def run_live_mic(
                 user_has_spoken = True
                 quiet_after_speech = 0
                 if not was_talking and not rt.state.is_speaking:
+                    if not speech_chunks:
+                        utt_start_ts = time.monotonic()
                     print(f"\n[mic hearing speech rms={eff_rms:.3f}...]", flush=True)
                 speech_chunks.append(scaled)
                 silence_run = 0

@@ -99,7 +99,8 @@ ROUTER_SYSTEM_PROMPT = (
     "Reply with ONLY ONE word:\n"
     "- DONE: the Voice Assistant reply already accurately and directly answered the User's actual question (e.g. correct general knowledge, chit-chat, or explanation that needs no tools).\n"
     "- TOOL: requires running a local tool, fetching live/current info (weather, web, files, folders, git, system state), opening a UI panel, fulfilling an unfinished promise to check/open/run something, OR correcting the Voice Assistant because it misheard the User or answered a different question than asked (e.g. answered 'capital' when the User asked 'currency', or ignored a User correction).\n"
-    "- THINK: requires writing/editing/debugging code or scripts, building a simulation/app, PCB/schematic/circuit/firmware/MCU design, datasheet analysis, or multi-step engineering work."
+    "- THINK: requires writing/editing/debugging code or scripts, building a simulation/app, PCB/schematic/circuit/firmware/MCU design, datasheet analysis, or multi-step engineering work.\n"
+    "If there is no Voice Assistant reply after the User's latest message, reply TOOL or THINK (never DONE)."
 )
 
 
@@ -364,6 +365,9 @@ def main() -> int:
         text_buf: list[str] = []
         turn_full_text: list[str] = []
         turn_started = [False]
+        last_assistant_open_ts = [0.0]
+        utt_speech_start_ts = [0.0]
+        last_unanswered_wake_ts = [0.0]
 
         if DEFAULT_KOKORO_MODEL.exists() and DEFAULT_KOKORO_VOICES.exists():
             from kokoro_onnx import Kokoro
@@ -524,6 +528,7 @@ def main() -> int:
         def on_token(piece: str) -> None:
             if not turn_started[0]:
                 turn_started[0] = True
+                last_assistant_open_ts[0] = time.monotonic()
                 turn_full_text.clear()
                 emit({"type": "assistant_start"})
             turn_full_text.append(piece)
@@ -868,6 +873,56 @@ def main() -> int:
                     if lt_text and lt_ts > last_routed_transcript_ts[0] and (now_m - lt_ts) <= 15.0:
                         route_completed_turn(lt_text, lt_ts)
 
+            # Silent-turn wakeup: after ~180+ open-mic frames, Plato-v3-Duplex's PAD bias can
+            # occasionally hesitate to emit <|im_start|> on its own even though Whisper heard the
+            # user clearly. If the user finished speaking, Whisper emitted a fresh transcript, and
+            # Gear-1 still hasn't opened a reply, inject `[USER TEXT]` and open the reply immediately!
+            if (
+                active_g2[0] is None
+                and not rt.state.is_open
+                and not rt.state.is_speaking
+                and pending_route_deadline[0] == 0.0
+                and quiet_after_speech[0] >= 7
+            ):
+                now_m = time.monotonic()
+                with latest_transcript_lock:
+                    lt_text, lt_ts = str(latest_transcript[0]), float(latest_transcript[1])
+                gear1_replied = (
+                    utt_speech_start_ts[0] > 0.0
+                    and last_assistant_open_ts[0] >= (utt_speech_start_ts[0] - 0.15)
+                )
+                if (
+                    not gear1_replied
+                    and lt_text.strip()
+                    and lt_ts > last_unanswered_wake_ts[0]
+                    and lt_ts > last_routed_transcript_ts[0]
+                    and (now_m - lt_ts) <= 12.0
+                ):
+                    last_unanswered_wake_ts[0] = lt_ts
+                    user_has_spoken[0] = False
+                    quiet_after_speech[0] = 0
+                    user_text_counter[0] += 1
+                    print(f"[duplex] Silent-turn wakeup -> inject_user_text #{user_text_counter[0]}: {lt_text!r}", file=sys.stderr, flush=True)
+                    rt.inject_user_text(user_text_counter[0], lt_text)
+                    ev0 = rt.open_assistant_reply()
+                    if ev0.turn_finished or not rt.state.is_speaking:
+                        if tts and text_buf:
+                            speak_chunk("".join(text_buf), is_turn_audio=True)
+                            text_buf.clear()
+                        if turn_started[0]:
+                            turn_started[0] = False
+                            full = "".join(turn_full_text)
+                            turn_full_text.clear()
+                            if full.strip():
+                                with latest_transcript_lock:
+                                    dialogue_log.append(("assistant", full.strip(), time.monotonic()))
+                            emit({"type": "assistant_done", "text": full})
+                            last_assistant_done_ts[0] = time.monotonic()
+                            pending_route_deadline[0] = time.monotonic() + 0.05
+                        else:
+                            # Gear-1 still emitted 0 tokens -> hand directly to Qwen4 router / Gear-2!
+                            route_completed_turn(lt_text, lt_ts)
+
             try:
                 chunk = audio_q.get(timeout=0.15)
             except queue.Empty:
@@ -894,6 +949,8 @@ def main() -> int:
                 user_has_spoken[0] = True
                 quiet_after_speech[0] = 0
                 if not was_talking and not rt.state.is_speaking:
+                    if not speech_chunks:
+                        utt_speech_start_ts[0] = time.monotonic()
                     transcript_event.clear()
                     emit({"type": "user_speech_start", "rms": round(eff_rms, 4)})
                 if not speech_chunks and pre_roll:
