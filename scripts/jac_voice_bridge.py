@@ -65,6 +65,8 @@ from plato_duplex.live_runtime import DesktopDuplexRuntime
 from plato_duplex.modules import IM_END_ID
 from scripts.run_hip_duplex import (
     DEFAULT_CKPT,
+    DEFAULT_DFLASH,
+    DEFAULT_EXP_PROF,
     DEFAULT_HIP_EXE,
     DEFAULT_NEMO,
     DEFAULT_PLE,
@@ -101,6 +103,31 @@ _DELEGATE_ACK_RE = re.compile(
 )
 
 
+# Direct user-action intent detector (catches tool requests even if Gear-1 tries to bluff!)
+_USER_ACTION_RE = re.compile(
+    r"\b("
+    r"write (a |me |the )?(python|rust|c|c\+\+|bash|html|js|script|program|code|firmware)|"
+    r"create (a |the )?(file|script|program|pcb|schematic|simulation)|"
+    r"(run|execute|launch) (it|that|the |this )|"
+    r"open (the )?(pcb|schematic|sim|simulator|browser|cad|models|settings|datasheet)|"
+    r"what('?s| is) the (weather|temperature|forecast|stock price|price of)|"
+    r"(list|show|check|what) (files|folders|directories|is in my|is on my desktop|git status)|"
+    r"(find|search|compare) .*(microchip|mcu|datasheet|cortex|pic|avr|sam[dl])|"
+    r"(drop|add|build) .*(pcb|schematic|circuit|mcu|board)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+# Complex requests benefit from brief Qwen4 <think> reasoning in Gear-2 (fast at 400+ tok/s with DFlash2!)
+_COMPLEX_GEAR2_RE = re.compile(
+    r"\b("
+    r"write|program|script|simulation|physics|refactor|debug|fix|code|firmware|"
+    r"pcb|schematic|circuit|datasheet|microchip|mcu|compare|power budget|register|pinout"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
 def _coerce_param(raw_val: str) -> Any:
     s = raw_val.strip()
     if not s:
@@ -128,6 +155,8 @@ def parse_duplex_tool_call(raw: str) -> tuple[str, dict[str, Any]] | None:
     """Parse both Qwen4 XML `<tool_call><function=name><parameter=k>v</parameter></function></tool_call>`
     and JSON `<tool_call>{"name": "...", "arguments": {...}}</tool_call>` payloads."""
     text = raw.strip()
+    if "</think>" in text:
+        text = text.split("</think>", 1)[1].strip()
     m_inner = re.search(r"<tool_call>([\s\S]*?)(?:</tool_call>|$)", text)
     body = m_inner.group(1).strip() if m_inner else text
     if not body:
@@ -161,6 +190,8 @@ def parse_duplex_tool_call(raw: str) -> tuple[str, dict[str, Any]] | None:
 
 def _strip_special_and_think(text: str) -> str:
     s = re.sub(r"<think>[\s\S]*?</think>", "", text)
+    if "</think>" in s:
+        s = s.split("</think>", 1)[1]
     s = re.sub(r"<tool_call>[\s\S]*?</tool_call>", "", s)
     s = re.sub(r"<\|[^|]+\|>", "", s)
     return " ".join(s.split()).strip()
@@ -192,7 +223,8 @@ class Gear2Task:
     waiting_call_id: str | None = None
     waiting_call_name: str | None = None
     steps: int = 0
-    max_steps: int = 6
+    max_steps: int = 16
+    use_thinking: bool = False
 
 
 def main() -> int:
@@ -254,12 +286,20 @@ def main() -> int:
         )
 
     try:
-        emit({"type": "status", "state": "loading", "detail": "Loading Nemotron 0.6B + Plato-v3-Duplex on RX 7900 XTX..."})
+        emit({"type": "status", "state": "loading", "detail": "Loading Nemotron 0.6B + Plato-v3-Duplex + DFlash2 (24k ctx)..."})
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         tok = AutoTokenizer.from_pretrained(str(DEFAULT_TOK), trust_remote_code=True)
         embed_w = load_embed_from_q4iq(DEFAULT_Q4IQ)
         encoder = NemotronStreamingEncoder(str(DEFAULT_NEMO), att_context_size=(56, 0)).to(device)
-        bridge = HipDuplexBridgeClient(DEFAULT_HIP_EXE, DEFAULT_Q4IQ, DEFAULT_PLE)
+        bridge = HipDuplexBridgeClient(
+            DEFAULT_HIP_EXE,
+            DEFAULT_Q4IQ,
+            DEFAULT_PLE,
+            ctx_size=24576,
+            vram_reserve_mb=3584,
+            dflash_path=DEFAULT_DFLASH if DEFAULT_DFLASH.is_file() else None,
+            expert_profile_path=DEFAULT_EXP_PROF if DEFAULT_EXP_PROF.is_file() else None,
+        )
     except Exception as e:
         emit({"type": "error", "message": f"Voice model load failed: {e}"})
         return 1
@@ -408,7 +448,7 @@ def main() -> int:
         has_user_asr = False
         try:
             from faster_whisper import WhisperModel
-            _wmodel = WhisperModel("tiny.en", device="cpu", compute_type="int8", cpu_threads=4)
+            _wmodel = WhisperModel("small.en", device="cpu", compute_type="int8", cpu_threads=6)
 
             def _asr_worker() -> None:
                 while True:
@@ -470,6 +510,7 @@ def main() -> int:
         user_text_counter = [0]
         pending_ack_deadline: list[float] = [0.0]
         pending_ack_user_ts: list[float] = [0.0]
+        last_g2_transcript_ts: list[float] = [0.0]
 
         def finish_gear2_with_summary(summary: str, *, ok: bool = True) -> None:
             active_g2[0] = None
@@ -491,6 +532,24 @@ def main() -> int:
                                 del dialogue_log[:-24]
                     emit({"type": "assistant_done", "text": full})
 
+        audio_q: queue.Queue[np.ndarray] = queue.Queue()
+
+        def _drain_stale_audio_after_gear2() -> None:
+            while audio_q.qsize() > 1:
+                try:
+                    audio_q.get_nowait()
+                except queue.Empty:
+                    break
+
+        def _merge_gear2_tools(extra: list[dict[str, Any]]) -> None:
+            norm = _normalize_tools_for_template(extra)
+            existing = {t["function"]["name"] for t in gear2_tools}
+            for t in norm:
+                nm = t["function"]["name"]
+                if nm not in existing:
+                    gear2_tools.append(t)
+                    existing.add(nm)
+
         def step_gear2() -> None:
             task = active_g2[0]
             if task is None or task.waiting_call_id is not None:
@@ -499,22 +558,29 @@ def main() -> int:
                 finish_gear2_with_summary("Completed the tool steps.", ok=True)
                 return
             task.steps += 1
-            emit({"type": "status", "state": "speaking", "rms": 0.0, "step_ms": 0.0, "detail": "Running local Gear-2 tool planner..."})
+            emit({"type": "status", "state": "speaking", "rms": 0.0, "step_ms": 0.0, "detail": "Running local DFlash2 Gear-2 agent..."})
             try:
-                p_ids = tok.apply_chat_template(
-                    task.messages,
-                    tools=gear2_tools if gear2_tools else None,
-                    add_generation_prompt=True,
-                    enable_thinking=False,
-                    tokenize=True,
-                )
+                # Use brief Qwen4 reasoning on complex coding/EE/PCB tasks (fast at ~400+ tok/s with DFlash2!)
+                tpl_kwargs: dict[str, Any] = {
+                    "tools": gear2_tools if gear2_tools else None,
+                    "add_generation_prompt": True,
+                    "tokenize": True,
+                }
+                if task.use_thinking:
+                    tpl_kwargs["enable_thinking"] = True
+                    tpl_kwargs["reasoning_effort"] = "low"
+                else:
+                    tpl_kwargs["enable_thinking"] = False
+                p_ids = tok.apply_chat_template(task.messages, **tpl_kwargs)
                 if not isinstance(p_ids, list):
                     p_ids = list(p_ids["input_ids"])
                 t0 = time.perf_counter()
-                out_ids = bridge.gear2_generate(p_ids, max_new=2048, stop_ids=[IM_END_ID])
+                out_ids = bridge.gear2_generate(p_ids, max_new=3072, stop_ids=[IM_END_ID])
                 dt_ms = (time.perf_counter() - t0) * 1000.0
+                _drain_stale_audio_after_gear2()
                 g2_raw = tok.decode(out_ids, skip_special_tokens=False)
-                print(f"[gear2] step={task.steps} {len(out_ids)} toks in {dt_ms:.0f}ms: {g2_raw[:220]!r}", file=sys.stderr, flush=True)
+                tps = len(out_ids) / max(dt_ms / 1000.0, 1e-3)
+                print(f"[gear2] step={task.steps} {len(out_ids)} toks in {dt_ms:.0f}ms ({tps:.1f} tok/s): {g2_raw[:220]!r}", file=sys.stderr, flush=True)
             except Exception as e:
                 print(f"[gear2 err] {e}", file=sys.stderr, flush=True)
                 finish_gear2_with_summary(f"Local tool planner error: {e}", ok=False)
@@ -576,6 +642,8 @@ def main() -> int:
             return full_user_req, [{"role": "system", "content": build_gear2_system_prompt()}] + merged
 
         def start_gear2_delegation(task_text: str, *, inject_delegate_call: bool) -> None:
+            with latest_transcript_lock:
+                last_g2_transcript_ts[0] = max(last_g2_transcript_ts[0], float(latest_transcript[1]))
             full_req, msgs = _build_gear2_messages(task_text)
             if not full_req.strip():
                 return
@@ -588,6 +656,7 @@ def main() -> int:
             active_g2[0] = Gear2Task(
                 task_text=full_req,
                 messages=msgs,
+                use_thinking=bool(_COMPLEX_GEAR2_RE.search(full_req)),
             )
             step_gear2()
 
@@ -597,7 +666,6 @@ def main() -> int:
         rec_proc = subprocess.Popen(rec_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         assert rec_proc.stdout is not None
 
-        audio_q: queue.Queue[np.ndarray] = queue.Queue()
         chunk_bytes = FRAME_SAMPLES * 4
 
         def rec_reader() -> None:
@@ -690,8 +758,11 @@ def main() -> int:
                     t_id = str(cmsg.get("id") or "")
                     t_name = str(cmsg.get("name") or "")
                     t_content = str(cmsg.get("content") or "")
-                    if len(t_content) > 3500:
-                        t_content = t_content[:3200] + "\n...[truncated]..."
+                    added_tools = cmsg.get("added_tools")
+                    if isinstance(added_tools, list) and added_tools:
+                        _merge_gear2_tools(added_tools)
+                    if len(t_content) > 6000:
+                        t_content = t_content[:5600] + "\n...[truncated]..."
                     task = active_g2[0]
                     if task is not None and (not task.waiting_call_id or task.waiting_call_id == t_id):
                         task.waiting_call_id = None
@@ -813,10 +884,20 @@ def main() -> int:
                             if len(dialogue_log) > 24:
                                 del dialogue_log[:-24]
                     emit({"type": "assistant_done", "text": full})
-                    # If Plato spoke a delegation ack (e.g. "Sure, let me look that up.") and no
-                    # Gear-2 task is active yet, arm a 400ms handoff to our local op=3 Gear-2 planner!
-                    if active_g2[0] is None and _DELEGATE_ACK_RE.search(full):
-                        # Flush any remaining speech buffer straight to Whisper immediately
+                    # Trigger local DFlash2 Gear-2 agent if:
+                    #  1. Plato spoke a delegation ack / can't-access phrase, OR
+                    #  2. The user's latest spoken request explicitly asked for code/tools/live data
+                    #     (eliminates Gear-1 bluffing an answer from memory!)
+                    with latest_transcript_lock:
+                        _lt_txt = str(latest_transcript[0])
+                        _lt_ts = float(latest_transcript[1])
+                    user_asked_action = bool(
+                        _lt_txt
+                        and _lt_ts > last_g2_transcript_ts[0]
+                        and (time.monotonic() - _lt_ts) <= 12.0
+                        and _USER_ACTION_RE.search(_lt_txt)
+                    )
+                    if active_g2[0] is None and (_DELEGATE_ACK_RE.search(full) or user_asked_action):
                         if has_user_asr and len(speech_chunks) >= 4:
                             user_asr_q.put(np.concatenate(speech_chunks))
                             speech_chunks.clear()

@@ -36,6 +36,8 @@ from plato_duplex.modules import IM_END_ID, IM_START_ID, PAD_TOKEN_ID
 DEFAULT_HIP_EXE = Path("/home/blackmamba/qwen4_fast_hip/qwen4_fast_iq_hip_714")
 DEFAULT_Q4IQ = Path("/mnt/e/models/qwen4-35b-a3b/qwen4_fast/plato_v3_duplex_iq3xxs.q4iq")
 DEFAULT_PLE = Path("/home/blackmamba/models/ple_iq4_nl.gguf")
+DEFAULT_DFLASH = Path("/home/blackmamba/models/dflash2_plato_v4_q8.q4iq")
+DEFAULT_EXP_PROF = Path("/home/blackmamba/models/expert_profile_q4ep.bin")
 DEFAULT_CKPT = Path("/home/blackmamba/models/plato-v3-duplex")
 DEFAULT_TOK = Path("/home/blackmamba/models/tokenizer-compat")
 DEFAULT_NEMO = Path("/mnt/e/models/plato-duplex/nemotron_extracted")
@@ -78,8 +80,10 @@ class HipDuplexBridgeClient(LlamaBridgeClient):
         q4iq_path: Path,
         ple_path: Path,
         *,
-        ctx_size: int = 8192,
-        vram_reserve_mb: int = 4096,
+        ctx_size: int = 24576,
+        vram_reserve_mb: int = 3584,
+        dflash_path: Path | None = None,
+        expert_profile_path: Path | None = None,
     ):
         cmd = [
             str(hip_exe),
@@ -90,6 +94,10 @@ class HipDuplexBridgeClient(LlamaBridgeClient):
             "--vram-reserve-mb", str(vram_reserve_mb),
             "--pad-id", str(PAD_TOKEN_ID),
         ]
+        if dflash_path is not None and Path(dflash_path).is_file():
+            cmd.extend(["--dflash", str(dflash_path)])
+        if expert_profile_path is not None and Path(expert_profile_path).is_file():
+            cmd.extend(["--expert-profile", str(expert_profile_path)])
         t0 = time.perf_counter()
         sp = Path.home() / "venvs/rocm714/lib/python3.14/site-packages"
         rocm_ld = ":".join([
