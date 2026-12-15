@@ -35,12 +35,15 @@ from plato_duplex.encoder import FRAME_SAMPLES, SAMPLE_RATE, NemotronLiveStreame
 from plato_duplex.live_runtime import DesktopDuplexRuntime, LlamaBridgeClient
 from plato_duplex.modules import IM_END_ID, IM_START_ID, PAD_TOKEN_ID
 
-def _pick_path(env_key: str, *candidates: Path) -> Path:
+def _pick_path(env_key: str, *candidates: Path, marker: str | None = None) -> Path:
     env_val = os.environ.get(env_key, "").strip()
     if env_val:
         return Path(env_val).expanduser()
     for c in candidates:
-        if c.exists():
+        if marker is not None:
+            if (c / marker).is_file():
+                return c
+        elif c.is_file():
             return c
     return candidates[0]
 
@@ -86,16 +89,19 @@ DEFAULT_CKPT = _pick_path(
     "PLATO_DUPLEX_CKPT",
     _JAC_MODELS,
     _HOME / "models" / "plato-v3-duplex",
+    marker="audio_proj.pt",
 )
 DEFAULT_TOK = _pick_path(
     "PLATO_TOKENIZER",
     _JAC_MODELS / "runtime" / "tokenizer-compat",
     _HOME / "models" / "tokenizer-compat",
+    marker="tokenizer.json",
 )
 DEFAULT_NEMO = _pick_path(
     "PLATO_NEMO_DIR",
     _JAC_MODELS / "runtime" / "nemotron_extracted",
     Path("/mnt/e/models/plato-duplex/nemotron_extracted"),
+    marker="model_weights.ckpt",
 )
 DEFAULT_KOKORO_MODEL = _pick_path(
     "PLATO_KOKORO_MODEL",
