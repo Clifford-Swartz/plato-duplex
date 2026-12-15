@@ -36,9 +36,14 @@ from typing import Any
 
 # Redirect stdout -> stderr BEFORE importing NeMo / PyTorch / ONNX so stray
 # library banners can NEVER corrupt our JSON-lines protocol on the real stdout fd.
-_REAL_STDOUT_FD = os.dup(1)
-os.dup2(2, 1)
-_JSON_OUT = os.fdopen(_REAL_STDOUT_FD, "w", buffering=1, encoding="utf-8")
+try:
+    _REAL_STDOUT_FD = os.dup(1)
+    os.dup2(2, 1)
+    _JSON_OUT = os.fdopen(_REAL_STDOUT_FD, "w", buffering=1, encoding="utf-8")
+except OSError:
+    # Fallback on Windows GUI subsystem when fd 2 has no console handle
+    _JSON_OUT = sys.stdout
+    sys.stdout = sys.stderr
 _JSON_LOCK = threading.Lock()
 
 
@@ -68,17 +73,23 @@ from scripts.run_hip_duplex import (
     DEFAULT_DFLASH,
     DEFAULT_EXP_PROF,
     DEFAULT_HIP_EXE,
+    DEFAULT_KOKORO_MODEL,
+    DEFAULT_KOKORO_VOICES,
     DEFAULT_NEMO,
     DEFAULT_PLE,
     DEFAULT_Q4IQ,
     DEFAULT_TOK,
     HipDuplexBridgeClient,
     _ensure_bluez_msbc,
+    has_pipewire_cli,
     load_embed_from_q4iq,
 )
 
-DEFAULT_KOKORO_MODEL = Path("/mnt/e/models/plato-duplex/kokoro/kokoro-v1.0.onnx")
-DEFAULT_KOKORO_VOICES = Path("/mnt/e/models/plato-duplex/kokoro/voices-v1.0.bin")
+_OS_LABEL = (
+    "Windows"
+    if os.name == "nt"
+    else ("macOS" if sys.platform == "darwin" else "Pop!_OS Linux")
+)
 
 # Clean QA system prompt (empirically verified: keeps full Qwen4-35B-A3B-Plato intelligence
 # without EmiliaDuplex delegation's 1-word guess bias, while handing live/local requests to Gear-2!)
@@ -91,7 +102,7 @@ QA_VOICE_SYSTEM_PROMPT = (
 # Model-driven Gear-2 router prompt (zero regexes!): runs on resident Qwen4-35B-A3B via op=3
 # in ~60 ms once per completed turn to decide DONE vs TOOL vs THINK with full context awareness.
 PRE_ROUTER_SYSTEM_PROMPT = (
-    "You are the gear-shift router for JAC, a local Pop!_OS Linux desktop & electrical engineering assistant "
+    f"You are the gear-shift router for JAC, a local {_OS_LABEL} desktop & electrical engineering assistant "
     "with tools for shell, files, code execution, web/weather search, browser, PCB/schematic/CAD panels, "
     "Microchip datasheets, and an MCU simulator.\n"
     "Look at the User's latest spoken request below (note: speech recognition may have minor phonetic typos like 'PyCon' for 'Python', or 'Watch'/'Once' for 'What's', e.g. 'Watch the capital of France' means 'What's the capital of France').\n"
@@ -102,7 +113,7 @@ PRE_ROUTER_SYSTEM_PROMPT = (
 )
 
 POST_ROUTER_SYSTEM_PROMPT = (
-    "You are the accuracy and action router for JAC, a local Pop!_OS Linux desktop & electrical engineering assistant "
+    f"You are the accuracy and action router for JAC, a local {_OS_LABEL} desktop & electrical engineering assistant "
     "with tools for shell, files, code execution, web/weather search, browser, PCB/schematic/CAD panels, "
     "Microchip datasheets, and an MCU simulator.\n"
     "Compare what the User actually asked against what the Voice Assistant just replied.\n"
@@ -368,18 +379,21 @@ def main() -> int:
 
     def build_gear2_system_prompt() -> str:
         panels_s = ", ".join(str(p) for p in open_panels) if open_panels else "Chat"
+        if os.name == "nt":
+            curl_hint = "call `jac__run_shell` using `curl.exe -s --max-time 6 \"https://wttr.in/Los+Angeles?format=3\"`"
+            gui_hint = "launch detached via PowerShell `Start-Process python -ArgumentList 'script_name.py'` so the shell returns immediately."
+        else:
+            curl_hint = "call `jac__run_shell` using `curl -s --max-time 6 'https://wttr.in/Los+Angeles?format=3'`"
+            gui_hint = "use bracket pattern `pkill -f '[s]cript_name.py' || true` and launch detached (`nohup python3 /path/to/script_name.py >/tmp/jac_gui.log 2>&1 & sleep 0.4; echo started`)."
         return (
-            f"You are Plato's local Gear-2 coding, hardware & tool agent running on Cliff's Pop!_OS Linux desktop (Black Mamba).\n"
+            f"You are Plato's local Gear-2 coding, hardware & tool agent running on a {_OS_LABEL} desktop inside JAC.\n"
             f"Active workspace directory: {cwd}\n"
             f"Open JAC panels: {panels_s}\n"
             f"Rules:\n"
             f"1. Execute the user's request immediately using `<tool_call>` — NEVER ask permission and NEVER claim you built a PCB, wrote/edited a file, ran a command, or opened a panel unless you actually invoked the `<tool_call>` in this turn and received its tool result.\n"
-            f"2. For live weather, news, stock prices, or quick web facts, call `jac__run_shell` using `curl` "
-            f"(for weather ALWAYS replace spaces in city names with `+`, e.g. `curl -s --max-time 6 'https://wttr.in/Los+Angeles?format=3'`).\n"
+            f"2. For live weather, news, stock prices, or quick web facts, {curl_hint} (always replace spaces in city names with `+`).\n"
             f"3. For files/folders use `jac__list_dir`, `jac__read_file`, `jac__edit_file`, or `jac__write_file` (never `mcp__filesystem__*`). For JAC tabs use `jac__ui_open_panel`.\n"
-            f"4. When writing or restarting a visual GUI program (e.g. Python tkinter or pygame simulation) so Cliff can see it live, "
-            f"use bracket pattern `pkill -f '[s]cript_name.py' || true` (so `pkill -f` never kills its own shell!) and launch detached "
-            f"(`nohup python3 /path/to/script_name.py >/tmp/jac_gui.log 2>&1 & sleep 0.4; echo started`).\n"
+            f"4. When writing or restarting a visual GUI program (e.g. Python tkinter or pygame simulation) so the user can see it live, {gui_hint}\n"
             f"5. For PCB / schematic / circuit design: first ensure the PCB toolkit is loaded via `jac__ui_open_panel(panel='pcb')` (if `jac__pcb_build_circuit` isn't already in your tools), then actually build the board with `jac__pcb_build_circuit(reset=true, components=[...], wires=[...], auto_layout=true, add_gnd_pour=true, auto_route=true)` (always assign explicit `ref` designators like `'U1'`, `'U2'`, `'J1'`, `'R1'`, `'C1'` on every component and use those exact refs in `wires`) and verify with `jac__pcb_ee_sanity_check`.\n"
             f"6. For pure conversational / factual QA (when tools are disabled), answer directly and accurately in 1-3 natural spoken sentences (no markdown, no bullet lists).\n"
             f"7. Once you have the real tool result (or direct answer), reply with a crisp, factual 1-2 sentence summary (no markdown, no code blocks) "
@@ -533,28 +547,45 @@ def main() -> int:
                     if tts_q.empty():
                         tts_turn_active.clear()
                     continue
-                pcm = np.clip(samples, -0.98, 0.98).astype(np.float32).tobytes()
-                cmd = ["pacat", "--playback", "--format=float32le", f"--rate={int(sr)}", "--channels=1", "--latency-msec=40"]
-                if bt_sink:
-                    cmd.extend(["-d", bt_sink])
-                proc = subprocess.Popen(
-                    cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-                )
-                with play_proc_lock:
-                    play_proc[0] = proc
-                try:
-                    if proc.stdin:
-                        proc.stdin.write(pcm)
-                        proc.stdin.close()
-                    proc.wait()
-                except Exception:
-                    pass
-                finally:
+                if has_pipewire_cli():
+                    pcm = np.clip(samples, -0.98, 0.98).astype(np.float32).tobytes()
+                    cmd = ["pacat", "--playback", "--format=float32le", f"--rate={int(sr)}", "--channels=1", "--latency-msec=40"]
+                    if bt_sink:
+                        cmd.extend(["-d", bt_sink])
+                    proc = subprocess.Popen(
+                        cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+                    )
                     with play_proc_lock:
-                        if play_proc[0] is proc:
-                            play_proc[0] = None
-                    if tts_q.empty():
-                        tts_turn_active.clear()
+                        play_proc[0] = proc
+                    try:
+                        if proc.stdin:
+                            proc.stdin.write(pcm)
+                            proc.stdin.close()
+                        proc.wait()
+                    except Exception:
+                        pass
+                    finally:
+                        with play_proc_lock:
+                            if play_proc[0] is proc:
+                                play_proc[0] = None
+                        if tts_q.empty():
+                            tts_turn_active.clear()
+                else:
+                    import sounddevice as sd
+                    arr = np.clip(samples, -0.98, 0.98).astype(np.float32).reshape(-1, 1)
+                    step_n = max(256, int(sr * 0.04))
+                    try:
+                        with sd.OutputStream(samplerate=int(sr), channels=1, dtype="float32") as out_s:
+                            for off in range(0, len(arr), step_n):
+                                if stop_play.is_set():
+                                    out_s.abort()
+                                    break
+                                out_s.write(arr[off : off + step_n])
+                    except Exception as e:
+                        print(f"[tts audio err] {e}", file=sys.stderr, flush=True)
+                    finally:
+                        if tts_q.empty():
+                            tts_turn_active.clear()
 
         if tts:
             threading.Thread(target=playback_worker, daemon=True).start()
@@ -865,29 +896,44 @@ def main() -> int:
             elif decision in ("TOOL", "THINK"):
                 start_gear2_delegation(lt_text, inject_delegate_call=True, use_thinking=(decision == "THINK"), include_tools=True)
 
-        rec_cmd = ["parec", "--format=float32le", f"--rate={SAMPLE_RATE}", "--channels=1", "--latency-msec=40"]
-        if bt_src:
-            rec_cmd.extend(["-d", bt_src])
-        rec_proc = subprocess.Popen(rec_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        assert rec_proc.stdout is not None
+        sd_in_stream = None
+        if has_pipewire_cli():
+            rec_cmd = ["parec", "--format=float32le", f"--rate={SAMPLE_RATE}", "--channels=1", "--latency-msec=40"]
+            if bt_src:
+                rec_cmd.extend(["-d", bt_src])
+            rec_proc = subprocess.Popen(rec_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            assert rec_proc.stdout is not None
+            chunk_bytes = FRAME_SAMPLES * 4
 
-        chunk_bytes = FRAME_SAMPLES * 4
+            def rec_reader() -> None:
+                assert rec_proc is not None and rec_proc.stdout is not None
+                while True:
+                    buf = rec_proc.stdout.read(chunk_bytes)
+                    if not buf or len(buf) < chunk_bytes:
+                        break
+                    audio_q.put(np.frombuffer(buf, dtype=np.float32).copy())
 
-        def rec_reader() -> None:
-            assert rec_proc is not None and rec_proc.stdout is not None
-            while True:
-                buf = rec_proc.stdout.read(chunk_bytes)
-                if not buf or len(buf) < chunk_bytes:
+            threading.Thread(target=rec_reader, daemon=True).start()
+
+            # Wait up to 1.2s for Bluetooth SCO link wakeup
+            for _ in range(15):
+                c = audio_q.get()
+                if float(np.max(np.abs(c))) > 1e-5:
                     break
-                audio_q.put(np.frombuffer(buf, dtype=np.float32).copy())
+        else:
+            import sounddevice as sd
 
-        threading.Thread(target=rec_reader, daemon=True).start()
+            def _sd_mic_cb(indata, _frames, _time_info, _status) -> None:
+                audio_q.put(indata[:, 0].astype(np.float32, copy=True))
 
-        # Wait up to 1.2s for Bluetooth SCO link wakeup
-        for _ in range(15):
-            c = audio_q.get()
-            if float(np.max(np.abs(c))) > 1e-5:
-                break
+            sd_in_stream = sd.InputStream(
+                samplerate=SAMPLE_RATE,
+                channels=1,
+                dtype="float32",
+                blocksize=FRAME_SAMPLES,
+                callback=_sd_mic_cb,
+            )
+            sd_in_stream.start()
 
         if greet and tts:
             speak_chunk("Plato voice is ready.", is_turn_audio=False)
@@ -1214,6 +1260,12 @@ def main() -> int:
         if rec_proc is not None:
             try:
                 rec_proc.terminate()
+            except Exception:
+                pass
+        if "sd_in_stream" in locals() and sd_in_stream is not None:
+            try:
+                sd_in_stream.stop()
+                sd_in_stream.close()
             except Exception:
                 pass
         _kill_active_play()

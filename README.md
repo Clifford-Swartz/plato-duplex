@@ -1,24 +1,36 @@
-# plato-duplex
+# plato-duplex — 80 ms Full-Duplex Voice + `500 tok/s` Gear-2 Tool Agent for JAC
 
-> **Debugging or bringing this up on the desktop?** Start with **[`DESKTOP_HANDOFF.md`](DESKTOP_HANDOFF.md)** — it covers all inspirations & product links (Familiar-1, Rime Prism, AmphionLive-1.0, Plato's Key `cb_eval`), verified training results, Hugging Face weight links, and the step-by-step 24 GB AMD desktop debugging checklist (including known gotchas).
+Turns **`Qwen4-35B-A3B-Plato-v3`** into a local **80 ms (12.5 Hz) full-duplex voice agent** with mid-sentence barge-in and unthrottled **`500+ tok/s` `DFlash2` Gear-2 tool execution** inside **[JAC (`jac-rs`)](https://github.com/Clifford-Swartz/jac-rs)** on **Windows 11 (NVIDIA CUDA / AMD HIP)** and **Linux (AMD ROCm / NVIDIA CUDA)**.
 
-Adapts **Qwen4-35B-A3B-Plato-v3-Heretic** into an 80 ms (12.5 Hz) full-duplex voice interaction Thinker following the Apache-2.0 **AmphionLive-1.0** (`arXiv:2612.13684`) recipe, while keeping all 256 routed MoE experts and the 20B PLE table frozen so the trained trunk LoRA patches directly back into your local desktop GGUF via `patch_qwen4_gguf.py` in ~18s.
+- **Using an AI coding agent (Antigravity, Claude Code, Cursor, Codex) to set this up?** Point it straight at **[`AI_SETUP_GUIDE.md`](AI_SETUP_GUIDE.md)**.
+- **Deep architectural & training notes:** See **[`DESKTOP_HANDOFF.md`](DESKTOP_HANDOFF.md)**.
 
-## Architecture
-- **Ears:** Frozen `nvidia/nemotron-3.5-asr-streaming-0.6b` (cache-aware FastConformer, 16 kHz → 80 ms frames, 1024-dim, `[56, 1]` right context, `USER_FRAME_LAG = 1`).
-- **Projector & Duplex Heads:** 2-layer `AudioProjector(1024 → 2048 → 2048)`, causal 38-frame `UserChannelFusion` (zero-init gates), and `CausalAudioYieldHead` with `h_null` dropout for active-writing barge-in detection.
-- **Thinker:** `Qwen4-35B-A3B-Plato-v3-Heretic` (`vocab_size=248320`, 100% bit-for-bit tokenizer match with `EmiliaDuplex-Compact`!), rank-64 LoRA on the 250 GGUF-patchable dense trunk matrices (`self_attn`, `linear_attn`, `shared_expert`).
-- **Mouth (Decoupled, Frozen):** `AmphionLive/AmphionLive-1.0-Talker` (48 kHz causal Dots TTS) or local streaming TTS (Kokoro / Qwen3-TTS) driven purely by the Thinker's text stream.
-- **Silent Turbo Mode (`<tool_call>`):** Unthrottled text generation when emitting tool calls or reasoning — Talker stays silent and audio frames queue until tool output returns.
+---
 
-## 3-Stage Training Pipeline
-1. **Stage 1 (`--stage 1`):** AudioProjector alignment (3,000 updates on English ASR; backbone + encoder frozen).
-2. **Stage 2 (`--stage 2`):** Rank-64 trunk LoRA ASR adaptation (English ASR; encoder frozen).
-3. **Stage 3 (`--stage 3`):** Full-duplex LoRA + `UserChannelFusion` + `CausalAudioYieldHead` on `AmphionLive/EmiliaDuplex-Compact` (`PAD` weight `0.05`, `h_null` dropout `0.3/0.5`).
+## Windows 11 Quickstart (24 GB NVIDIA RTX 3090 / 4090 / 5090 + 32 GB RAM)
 
-## Quick Start on RunPod (1× H200 / B200)
-```bash
-bash scripts/setup_runpod.sh
-python scripts/verify_qwen4_ple.py --model /workspace/models/Qwen4-35B-A3B-Plato-v3-Heretic
-python -m plato_duplex.train --stage 1 --model /workspace/models/Qwen4-35B-A3B-Plato-v3-Heretic --out /workspace/runs/stage1
+Open PowerShell and run:
+
+```powershell
+irm https://raw.githubusercontent.com/Clifford-Swartz/plato-duplex/main/install_windows.ps1 | iex
 ```
+
+This automatically:
+1. Creates `%USERPROFILE%\.jac\voice\venv` with CUDA PyTorch + Windows-safe NeMo streaming encoder, `Kokoro v1.0 ONNX`, and `faster-whisper` (**no Visual Studio or CUDA Toolkit installation needed**).
+2. Downloads prebuilt **`qwen4_fast_iq.exe`** (+ bundled CUDA 12.8 DLLs) from [`Clifford-Swartz/qwen4-radeon-500-tok-sec`](https://github.com/Clifford-Swartz/qwen4-radeon-500-tok-sec/releases/latest).
+3. Downloads the ready-to-run **`Plato-v3-Duplex`** runtime bundle from [`smoothovalrock/Qwen4-35B-A3B-Plato-v3-Duplex`](https://huggingface.co/smoothovalrock/Qwen4-35B-A3B-Plato-v3-Duplex) + the 20B host-RAM PLE shard from [`smoothovalrock/Qwen4-35B-A3B-Plato-v3`](https://huggingface.co/smoothovalrock/Qwen4-35B-A3B-Plato-v3).
+4. Drops **`JAC-Windows-x64.exe`** onto your Desktop — open JAC and click the **Microphone** button!
+
+---
+
+## Architecture Highlights
+
+- **Ears:** Frozen `nvidia/nemotron-3.5-asr-streaming-0.6b` (cache-aware FastConformer, 16 kHz → 80 ms frames, 1024-dim, `USER_FRAME_LAG = 1`, **`4.40% WER`** on `LibriSpeech test.clean`).
+- **Projector & Duplex Heads (`audio_proj.pt` + `heads.pt`):** 2-layer `AudioProjector(1024 → 2048 → 2048)`, causal 38-frame `UserChannelFusion`, and `CausalAudioYieldHead` (`h_null` dropout) for `<40 ms` mid-sentence barge-in cutoff.
+- **Thinker + Two-Gear Engine (`qwen4_fast_iq --duplex-bridge`):**
+  - **Gear 1 (Voice):** Runs at `~8–12 ms` per `80 ms` frame (`14.2 GiB` VRAM MoE trunk + `10.7 GiB` 20B PLE in host RAM).
+  - **Gear 2 (`op == 3` Silent Turbo Tool Runner):** Takes a bit-exact (`max_diff = 0.0`) host snapshot of live KV/GDN/PLE state, executes multi-step JAC coding/shell/PCB/datasheet/web tools at `500+ tok/s` with `DFlash2`, restores the voice session bit-exact, and speaks **only a crisp 1–2 sentence summary** via `Kokoro v1.0 ONNX`.
+
+## License
+
+Apache-2.0

@@ -11,7 +11,9 @@ Uses:
 from __future__ import annotations
 
 import argparse
+import os
 import queue
+import shutil
 import struct
 import subprocess
 import sys
@@ -33,14 +35,86 @@ from plato_duplex.encoder import FRAME_SAMPLES, SAMPLE_RATE, NemotronLiveStreame
 from plato_duplex.live_runtime import DesktopDuplexRuntime, LlamaBridgeClient
 from plato_duplex.modules import IM_END_ID, IM_START_ID, PAD_TOKEN_ID
 
-DEFAULT_HIP_EXE = Path("/home/blackmamba/qwen4_fast_hip/qwen4_fast_iq_hip_714")
-DEFAULT_Q4IQ = Path("/mnt/e/models/qwen4-35b-a3b/qwen4_fast/plato_v3_duplex_iq3xxs.q4iq")
-DEFAULT_PLE = Path("/home/blackmamba/models/ple_iq4_nl.gguf")
-DEFAULT_DFLASH = Path("/home/blackmamba/models/dflash2_plato_v4_q8.q4iq")
-DEFAULT_EXP_PROF = Path("/home/blackmamba/models/expert_profile_q4ep.bin")
-DEFAULT_CKPT = Path("/home/blackmamba/models/plato-v3-duplex")
-DEFAULT_TOK = Path("/home/blackmamba/models/tokenizer-compat")
-DEFAULT_NEMO = Path("/mnt/e/models/plato-duplex/nemotron_extracted")
+def _pick_path(env_key: str, *candidates: Path) -> Path:
+    env_val = os.environ.get(env_key, "").strip()
+    if env_val:
+        return Path(env_val).expanduser()
+    for c in candidates:
+        if c.exists():
+            return c
+    return candidates[0]
+
+
+_HOME = Path.home()
+_JAC_VOICE = _HOME / ".jac" / "voice"
+_JAC_MODELS = _JAC_VOICE / "models"
+_JAC_BIN = _JAC_VOICE / "bin"
+
+DEFAULT_HIP_EXE = _pick_path(
+    "PLATO_ENGINE_EXE",
+    _JAC_BIN / "qwen4_fast_iq.exe",
+    _JAC_BIN / "qwen4_fast_iq_hip.exe",
+    _JAC_BIN / "qwen4_fast_iq_hip_714",
+    _JAC_BIN / "qwen4_fast_iq",
+    _HOME / "qwen4_fast_hip" / "qwen4_fast_iq_hip_714",
+    _HOME / "qwen4_fast_hip" / "qwen4_fast_iq_hip",
+)
+DEFAULT_Q4IQ = _pick_path(
+    "PLATO_Q4IQ",
+    _JAC_MODELS / "runtime" / "plato_v3_duplex_iq3xxs.q4iq",
+    _HOME / "models" / "plato_v3_duplex_iq3xxs.q4iq",
+    Path("/mnt/e/models/qwen4-35b-a3b/qwen4_fast/plato_v3_duplex_iq3xxs.q4iq"),
+)
+DEFAULT_PLE = _pick_path(
+    "PLATO_PLE_GGUF",
+    _JAC_MODELS / "ple_iq4_nl.gguf",
+    _JAC_MODELS / "UD-IQ4_XS-Heretic" / "Qwen4-35B-A3B-Plato-v3-Heretic-UD-IQ4_XS-00002-of-00002.gguf",
+    _HOME / "models" / "ple_iq4_nl.gguf",
+    Path("/mnt/e/models/qwen4-35b-a3b/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf"),
+)
+DEFAULT_DFLASH = _pick_path(
+    "PLATO_DFLASH",
+    _JAC_MODELS / "runtime" / "dflash2_plato_v4_q8.q4iq",
+    _HOME / "models" / "dflash2_plato_v4_q8.q4iq",
+)
+DEFAULT_EXP_PROF = _pick_path(
+    "PLATO_EXPERT_PROFILE",
+    _JAC_MODELS / "runtime" / "expert_profile_q4ep.bin",
+    _HOME / "models" / "expert_profile_q4ep.bin",
+)
+DEFAULT_CKPT = _pick_path(
+    "PLATO_DUPLEX_CKPT",
+    _JAC_MODELS,
+    _HOME / "models" / "plato-v3-duplex",
+)
+DEFAULT_TOK = _pick_path(
+    "PLATO_TOKENIZER",
+    _JAC_MODELS / "runtime" / "tokenizer-compat",
+    _HOME / "models" / "tokenizer-compat",
+)
+DEFAULT_NEMO = _pick_path(
+    "PLATO_NEMO_DIR",
+    _JAC_MODELS / "runtime" / "nemotron_extracted",
+    Path("/mnt/e/models/plato-duplex/nemotron_extracted"),
+)
+DEFAULT_KOKORO_MODEL = _pick_path(
+    "PLATO_KOKORO_MODEL",
+    _JAC_MODELS / "runtime" / "kokoro" / "kokoro-v1.0.onnx",
+    Path("/mnt/e/models/plato-duplex/kokoro/kokoro-v1.0.onnx"),
+)
+DEFAULT_KOKORO_VOICES = _pick_path(
+    "PLATO_KOKORO_VOICES",
+    _JAC_MODELS / "runtime" / "kokoro" / "voices-v1.0.bin",
+    Path("/mnt/e/models/plato-duplex/kokoro/voices-v1.0.bin"),
+)
+
+
+def has_pipewire_cli() -> bool:
+    return (
+        sys.platform.startswith("linux")
+        and shutil.which("pacat") is not None
+        and shutil.which("parec") is not None
+    )
 
 DEFAULT_SYSTEM_PROMPT = (
     "You are a helpful voice assistant. You talk with the user by voice and answer their questions directly."
@@ -99,29 +173,49 @@ class HipDuplexBridgeClient(LlamaBridgeClient):
         if expert_profile_path is not None and Path(expert_profile_path).is_file():
             cmd.extend(["--expert-profile", str(expert_profile_path)])
         t0 = time.perf_counter()
-        sp = Path.home() / "venvs/rocm714/lib/python3.14/site-packages"
-        rocm_ld = ":".join([
-            str(sp / "_rocm_sdk_libraries_gfx110X_all/lib"),
-            str(sp / "_rocm_sdk_core/lib"),
-            str(sp / "_rocm_sdk_devel/lib"),
-        ])
-        import os
         bridge_env = os.environ.copy()
-        bridge_env["LD_LIBRARY_PATH"] = f"{rocm_ld}:{bridge_env.get('LD_LIBRARY_PATH', '')}".rstrip(":")
-        bridge_env["ROCR_VISIBLE_DEVICES"] = "0"
+        if os.name == "nt":
+            exe_dir = str(Path(hip_exe).resolve().parent)
+            bridge_env["PATH"] = f"{exe_dir};{bridge_env.get('PATH', '')}"
+        else:
+            for py_ver in ("python3.14", "python3.13", "python3.12", "python3.11"):
+                sp = Path.home() / f"venvs/rocm714/lib/{py_ver}/site-packages"
+                if (sp / "_rocm_sdk_core/lib").is_dir():
+                    rocm_ld = ":".join([
+                        str(sp / "_rocm_sdk_libraries_gfx110X_all/lib"),
+                        str(sp / "_rocm_sdk_core/lib"),
+                        str(sp / "_rocm_sdk_devel/lib"),
+                    ])
+                    bridge_env["LD_LIBRARY_PATH"] = f"{rocm_ld}:{bridge_env.get('LD_LIBRARY_PATH', '')}".rstrip(":")
+                    bridge_env.setdefault("ROCR_VISIBLE_DEVICES", "0")
+                    break
+        popen_kwargs: dict = {}
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
         self.proc = subprocess.Popen(
-            cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=bridge_env
+            cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=bridge_env, **popen_kwargs
         )
         assert self.proc.stderr is not None
-        ready = self.proc.stderr.readline().decode("utf-8", errors="replace").strip()
+        pre_lines: list[str] = []
+        ready = ""
+        while True:
+            raw_line = self.proc.stderr.readline()
+            if not raw_line:
+                break
+            line_s = raw_line.decode("utf-8", errors="replace").strip()
+            if line_s.startswith("READY "):
+                ready = line_s
+                break
+            if line_s:
+                pre_lines.append(line_s)
         if not ready.startswith("READY "):
-            err = self.proc.stderr.read().decode("utf-8", errors="replace")
-            raise RuntimeError(f"qwen4_fast_iq_hip_714 --duplex-bridge failed: {ready!r}\n{err}")
+            tail = "\n".join(pre_lines[-30:])
+            raise RuntimeError(f"{Path(hip_exe).name} --duplex-bridge failed to start:\n{tail}")
         parts = ready.split()
         self.hidden_size = int(parts[1])
         self.vocab_size = int(parts[2])
         print(
-            f"[duplex] HIP bridge READY (H={self.hidden_size}, V={self.vocab_size}) "
+            f"[duplex] Engine bridge READY (H={self.hidden_size}, V={self.vocab_size}) "
             f"in {time.perf_counter() - t0:.2f}s",
             flush=True,
         )
@@ -201,6 +295,8 @@ def run_wav_benchmark(
 def _ensure_bluez_msbc() -> tuple[str | None, str | None]:
     """AirPods Pro 2 default to LC3-24kHz HFP on Linux which sends all-zero mic frames;
     force 16 kHz mSBC HFP automatically and return (bluez_source, bluez_sink) if active."""
+    if not sys.platform.startswith("linux") or shutil.which("pactl") is None:
+        return None, None
     bt_src = None
     bt_sink = None
     try:
@@ -338,28 +434,45 @@ def run_live_mic(
                 if tts_q.empty():
                     tts_turn_active.clear()
                 continue
-            pcm = np.clip(samples, -0.98, 0.98).astype(np.float32).tobytes()
-            cmd = ["pacat", "--playback", "--format=float32le", f"--rate={int(sr)}", "--channels=1", "--latency-msec=40"]
-            if bt_sink:
-                cmd.extend(["-d", bt_sink])
-            proc = subprocess.Popen(
-                cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            )
-            with play_proc_lock:
-                play_proc[0] = proc
-            try:
-                if proc.stdin:
-                    proc.stdin.write(pcm)
-                    proc.stdin.close()
-                proc.wait()
-            except Exception:
-                pass
-            finally:
+            if has_pipewire_cli():
+                pcm = np.clip(samples, -0.98, 0.98).astype(np.float32).tobytes()
+                cmd = ["pacat", "--playback", "--format=float32le", f"--rate={int(sr)}", "--channels=1", "--latency-msec=40"]
+                if bt_sink:
+                    cmd.extend(["-d", bt_sink])
+                proc = subprocess.Popen(
+                    cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
                 with play_proc_lock:
-                    if play_proc[0] is proc:
-                        play_proc[0] = None
-                if tts_q.empty():
-                    tts_turn_active.clear()
+                    play_proc[0] = proc
+                try:
+                    if proc.stdin:
+                        proc.stdin.write(pcm)
+                        proc.stdin.close()
+                    proc.wait()
+                except Exception:
+                    pass
+                finally:
+                    with play_proc_lock:
+                        if play_proc[0] is proc:
+                            play_proc[0] = None
+                    if tts_q.empty():
+                        tts_turn_active.clear()
+            else:
+                import sounddevice as sd
+                arr = np.clip(samples, -0.98, 0.98).astype(np.float32).reshape(-1, 1)
+                step_n = max(256, int(sr * 0.04))
+                try:
+                    with sd.OutputStream(samplerate=int(sr), channels=1, dtype="float32") as out_s:
+                        for off in range(0, len(arr), step_n):
+                            if stop_play.is_set():
+                                out_s.abort()
+                                break
+                            out_s.write(arr[off : off + step_n])
+                except Exception as e:
+                    print(f"[tts audio err] {e}", file=sys.stderr)
+                finally:
+                    if tts_q.empty():
+                        tts_turn_active.clear()
 
     if tts:
         threading.Thread(target=playback_worker, daemon=True).start()
@@ -427,30 +540,46 @@ def run_live_mic(
     rt.is_talker_playing = is_talker_playing
     rt.prefill_system_prompt(system_prompt)
 
-    # Native PipeWire/PulseAudio 16 kHz f32le mono capture (verified live on AirPods Pro 2 mSBC!)
-    rec_cmd = ["parec", "--format=float32le", f"--rate={SAMPLE_RATE}", "--channels=1", "--latency-msec=40"]
-    if bt_src:
-        rec_cmd.extend(["-d", bt_src])
-    rec_proc = subprocess.Popen(rec_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    assert rec_proc.stdout is not None
     audio_q: queue.Queue[np.ndarray] = queue.Queue()
-    chunk_bytes = FRAME_SAMPLES * 4  # 1280 float32 samples = 80 ms
+    rec_proc: subprocess.Popen | None = None
+    sd_in_stream = None
+    if has_pipewire_cli():
+        rec_cmd = ["parec", "--format=float32le", f"--rate={SAMPLE_RATE}", "--channels=1", "--latency-msec=40"]
+        if bt_src:
+            rec_cmd.extend(["-d", bt_src])
+        rec_proc = subprocess.Popen(rec_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        assert rec_proc.stdout is not None
+        chunk_bytes = FRAME_SAMPLES * 4  # 1280 float32 samples = 80 ms
 
-    def rec_reader():
-        while True:
-            buf = rec_proc.stdout.read(chunk_bytes)
-            if not buf or len(buf) < chunk_bytes:
+        def rec_reader():
+            assert rec_proc is not None and rec_proc.stdout is not None
+            while True:
+                buf = rec_proc.stdout.read(chunk_bytes)
+                if not buf or len(buf) < chunk_bytes:
+                    break
+                audio_q.put(np.frombuffer(buf, dtype=np.float32).copy())
+
+        threading.Thread(target=rec_reader, daemon=True).start()
+        print("[duplex] Waiting for audio mic link...", flush=True)
+        for _ in range(15):
+            c = audio_q.get()
+            if float(np.max(np.abs(c))) > 1e-5:
                 break
-            audio_q.put(np.frombuffer(buf, dtype=np.float32).copy())
+    else:
+        import sounddevice as sd
 
-    threading.Thread(target=rec_reader, daemon=True).start()
+        def _sd_cb(indata, _frames, _time_info, _status):
+            audio_q.put(indata[:, 0].astype(np.float32, copy=True))
 
-    # Wait ~1.2s for Bluetooth SCO link wakeup so we don't feed dead zero frames into Plato!
-    print("[duplex] Waiting for AirPods SCO mic link...", flush=True)
-    for _ in range(15):
-        c = audio_q.get()
-        if float(np.max(np.abs(c))) > 1e-5:
-            break
+        sd_in_stream = sd.InputStream(
+            samplerate=SAMPLE_RATE,
+            channels=1,
+            dtype="float32",
+            blocksize=FRAME_SAMPLES,
+            callback=_sd_cb,
+        )
+        sd_in_stream.start()
+        print("[duplex] Windows/PortAudio sounddevice mic stream active (16 kHz, 80 ms frames)", flush=True)
 
     # Now that Bluetooth SCO is live, speak audible greeting into AirPods!
     if tts:
@@ -550,7 +679,14 @@ def run_live_mic(
     except KeyboardInterrupt:
         print("\n[duplex] Shutting down cleanly...", flush=True)
     finally:
-        rec_proc.terminate()
+        if rec_proc is not None:
+            rec_proc.terminate()
+        if sd_in_stream is not None:
+            try:
+                sd_in_stream.stop()
+                sd_in_stream.close()
+            except Exception:
+                pass
         _kill_active_play()
         if tts:
             tts_q.put(None)
@@ -569,8 +705,8 @@ def main() -> None:
     ap.add_argument("--yield-threshold", type=float, default=0.25)
     ap.add_argument("--mic-gain", type=float, default=2.5)
     ap.add_argument("--system", type=str, default=DEFAULT_SYSTEM_PROMPT)
-    ap.add_argument("--kokoro-model", type=Path, default=Path("/mnt/e/models/plato-duplex/kokoro/kokoro-v1.0.onnx"))
-    ap.add_argument("--kokoro-voices", type=Path, default=Path("/mnt/e/models/plato-duplex/kokoro/voices-v1.0.bin"))
+    ap.add_argument("--kokoro-model", type=Path, default=DEFAULT_KOKORO_MODEL)
+    ap.add_argument("--kokoro-voices", type=Path, default=DEFAULT_KOKORO_VOICES)
     args = ap.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
