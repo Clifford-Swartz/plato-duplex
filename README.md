@@ -33,4 +33,4 @@ This automatically:
 
 ## License
 
-Apache-2.0
+MIT + NO CLAUDE License (`MITNC-1.0` / `LicenseRef-MITNC-1.0`) — see [`LICENSE`](./LICENSE).
